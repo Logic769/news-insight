@@ -103,13 +103,19 @@ def _digit_signature(text: str) -> str:
 
 
 def _token_supported(token: str, evidence: str) -> bool:
-    # Boundary match, not a plain substring: "2026-4-2" must not be backed by
-    # "2026-4-20" and "500元" must not be backed by "1500元".
-    if re.search(rf"(?<![0-9A-Za-z]){re.escape(token)}(?![0-9A-Za-z])", evidence):
+    # Phone numbers compare digit runs so "010-58882999" and "01058882999"
+    # match, without letting a date's separator style pass by accident.
+    if re.fullmatch(r"(?:1[3-9]\d{9}|\d{3,4}[- ]?\d{6,8})", token):
+        digits = re.sub(r"\D", "", token)
+        ev_digits = re.sub(r"\D", "", evidence)
+        return re.search(rf"(?<!\d){re.escape(digits)}(?!\d)", ev_digits) is not None
+    # Numeric boundary, not a plain substring: "2026-4-2" must not be backed
+    # by "2026-4-20" and "500元" must not be backed by "1500元".  A unit may
+    # be followed by ASCII context ("500万元B类") so only digits bound it.
+    if re.search(rf"(?<!\d){re.escape(token)}(?!\d)", evidence):
         return True
     if "元" in token or "%" in token:
-        # Unit-bearing amounts must match exactly (ignoring whitespace); the
-        # digit signature would wrongly accept "500元" from "500万元".
+        # Unit-bearing amounts must still match exactly (ignoring whitespace).
         return False
     sig = _digit_signature(token)
     if not sig:

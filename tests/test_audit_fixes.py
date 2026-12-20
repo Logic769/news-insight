@@ -100,6 +100,14 @@ def test_relative_date_must_be_anchored_and_handles_anchored_phrase():
     assert normalize_deadline("自发布之日起施行。请于5日内提交审核材料", base) is None
     assert normalize_deadline("自2026年1月1日起30日内", base) == "2026-01-31"
     assert normalize_deadline("即日起5日内", base) == "2026-03-10"
+    assert normalize_deadline("发布之日起30日内", base) == "2026-04-04"
+    # Non-publication event anchors must not borrow the publication date.
+    assert normalize_deadline("自验收之日起30日内", base) is None
+
+
+def test_month_end_allow_past_keeps_same_year():
+    assert normalize_deadline("1月底", dt.date(2026, 9, 1), allow_past=True) == "2026-01-31"
+    assert normalize_deadline("1月底", dt.date(2026, 9, 1)) == "2027-01-31"
 
 
 def test_rules_engine_supports_month_end_and_relative_phrases():
@@ -180,6 +188,9 @@ def test_checklist_fact_token_requires_numeric_boundary():
     assert _token_supported("500元", "1500元") is False
     assert _token_supported("500元", "500万元") is False
     assert _token_supported("2026-04-20", "截止2026年4月20日") is True
+    assert _token_supported("500万元", "500万元B类") is True
+    assert _token_supported("01058882999", "咨询电话：010-58882999") is True
+    assert _token_supported("01058882999", "咨询电话：010-5888299x") is False
 
 
 def test_checklist_input_accepts_project_category_without_legacy_tag():
@@ -209,6 +220,11 @@ def test_html_sanitizer_strips_active_content():
     assert clean == '<p><b>Hi</b><br /><a>link</a><img src="/a.png" alt="ok" /></p>'
     assert "bad" not in clean and "script" not in clean and "iframe" not in clean
     assert html_sanitize.sanitize_body_html(None) is None
+    assert html_sanitize.sanitize_body_html(
+        '<p>前</p><embed src="x"><p>后</p><svg />尾'
+    ) == "<p>前</p><p>后</p>尾"
+    assert "//evil.com" not in (html_sanitize.sanitize_body_html('<a href="//evil.com">x</a>') or "")
+    assert "\\\\evil.com" not in (html_sanitize.sanitize_body_html('<a href="/\\evil.com">x</a>') or "")
 
 
 def test_store_and_read_article_sanitizes_body_html(tmp_path):
@@ -224,6 +240,7 @@ def test_store_and_read_article_sanitizes_body_html(tmp_path):
         )
         item = db.get_article(conn, "a1") or {}
         assert item["body_html"] == "<p>ok</p>"
+        assert db.set_body_html(conn, article_id="a1", body_html="<script>x</script>") is False
     finally:
         conn.close()
 

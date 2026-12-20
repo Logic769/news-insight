@@ -768,16 +768,26 @@ def admin_summary(conn: sqlite3.Connection, *, days: int = 7) -> dict[str, Any]:
     # would double-count each API job (1 job -> succeeded 2).  Exclude runs
     # that belong to a job in this window; remaining runs are CLI/sync batches.
     job_run_ids: set[int] = set()
+    partial_failed = 0
     for row in conn.execute(
-        "SELECT result FROM analysis_jobs WHERE created_at >= ? AND result IS NOT NULL",
+        "SELECT status, result FROM analysis_jobs WHERE created_at >= ? AND result IS NOT NULL",
         (start_utc_space,),
     ):
         try:
             parsed = json.loads(row["result"])
-            if isinstance(parsed, dict) and parsed.get("run_id") is not None:
-                job_run_ids.add(int(parsed["run_id"]))
+            if isinstance(parsed, dict):
+                if parsed.get("run_id") is not None:
+                    job_run_ids.add(int(parsed["run_id"]))
+                if row["status"] == "succeeded" and int(parsed.get("errors") or 0) > 0:
+                    partial_failed += 1
         except (TypeError, ValueError):
             continue
+    if partial_failed:
+        # A job with per-article errors keeps status=succeeded but its run had
+        # errors>0; count it as failed after excluding the run to preserve the
+        # partial-failure signal the dashboard had before de-duplication.
+        jobs["succeeded"] = max(0, jobs.get("succeeded", 0) - partial_failed)
+        jobs["failed"] = jobs.get("failed", 0) + partial_failed
     run_succeeded = run_failed = 0
     for row in conn.execute(
         "SELECT id, finished_at, errors FROM runs WHERE started_at >= ?", (start_utc_space,)

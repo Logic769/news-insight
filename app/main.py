@@ -1581,7 +1581,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     }
                 },
             )
-        if checklist is None:
+        if (
+            checklist is None
+            or checklist_service.checklist_input_from_detail(row) is None
+        ):
             return JSONResponse(
                 status_code=404,
                 content={
@@ -1623,8 +1626,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     }
                 },
             )
-        if existing is not None:
-            return _checklist_data(row, existing)
         source = checklist_service.checklist_input_from_detail(row)
         if source is None:
             return JSONResponse(
@@ -1637,6 +1638,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     }
                 },
             )
+        if existing is not None:
+            return _checklist_data(row, existing)
         # 清单生成会调用 LLM，和批量分析共用同一把非阻塞锁：既防重复烧 token，
         # 也避免多个并发 force 请求把上游打满。拿不到锁时明确返回 409。
         if not ANALYZE_LOCK.acquire(blocking=False):

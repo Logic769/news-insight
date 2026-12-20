@@ -151,7 +151,11 @@ def _plausible_model_date(value: str, base: dt.date | None) -> bool:
         parsed = dt.date.fromisoformat(value)
     except ValueError:
         return False
-    return base is None or abs(parsed.year - base.year) <= _MODEL_DATE_YEAR_WINDOW
+    if base is None:
+        # Without a publication date the year window cannot be checked; never
+        # promote an inferred complete date to verified=True.
+        return False
+    return abs(parsed.year - base.year) <= _MODEL_DATE_YEAR_WINDOW
 
 
 def _model_date_matches_text(value: str, raw_text: str) -> bool:
@@ -186,7 +190,7 @@ def normalize_deadline(
     # N日/N天 anywhere in the text (the old behaviour) turns an unrelated
     # "5日内审核" into the deadline whenever "之日起" appears earlier.
     relative = re.search(
-        r"(?:自[^，。；\n]{0,8}?之日(?:起|后)?|即日起)\s*[：:，,]?\s*"
+        r"(?:(?:自)?(?:发布|公告|通知|印发|公布|下发|发出)之日(?:起|后)?|即日起)\s*[：:，,]?\s*"
         r"(\d{1,3}|[一二三四五六七八九十]{1,2})\s*(?:个)?\s*(?:自然)?(?:日|天|工作日)",
         text,
     )
@@ -247,7 +251,11 @@ def normalize_deadline(
             year = int(month_end_match.group(1)) if month_end_match.group(1) else base.year
             try:
                 candidate = dt.date(year, month, calendar.monthrange(year, month)[1])
-                if month_end_match.group(1) is None and candidate < base - dt.timedelta(days=180):
+                if (
+                    month_end_match.group(1) is None
+                    and not allow_past
+                    and candidate < base - dt.timedelta(days=180)
+                ):
                     candidate = dt.date(base.year + 1, month, calendar.monthrange(base.year + 1, month)[1])
             except ValueError:
                 return None
@@ -592,7 +600,7 @@ def _pick_range(raw_text: str) -> tuple[str, str] | None:
 _RULE_PATTERNS: tuple[tuple[str, str], ...] = (
     (
         "relative",
-        r"(?:自[^，。；\n]{0,8}?之日(?:起|后)?|即日起)\s*[：:，,]?\s*"
+        r"(?:(?:自)?(?:发布|公告|通知|印发|公布|下发|发出)之日(?:起|后)?|即日起)\s*[：:，,]?\s*"
         r"([0-9]{1,3}|[一二三四五六七八九十]{1,2})\s*(?:个)?\s*(?:自然)?(?:日|天|工作日)",
     ),
     (

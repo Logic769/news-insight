@@ -431,6 +431,16 @@ def init_db(db_path: Path) -> None:
                 raise RuntimeError(
                     "只读数据库 schema 落后，缺少: " + ", ".join(missing)
                 ) from exc
+            if _norm_version(conn) < _NORM_VERSION:
+                LOG.error(
+                    "数据库只读且检索归一版本落后（%d < %d）；旧缓存会漏检含新增空白的文章。"
+                    "请先以可写方式启动一次完成重建，再切回只读挂载。",
+                    _norm_version(conn),
+                    _NORM_VERSION,
+                )
+                raise RuntimeError(
+                    "只读数据库检索归一版本落后，请先以可写方式启动一次完成重建"
+                ) from exc
             LOG.debug("数据库只读，跳过 schema 初始化：%s", exc)
             return
 
@@ -494,13 +504,16 @@ def _migrate_columns(conn: sqlite3.Connection) -> None:
         raise
 
 
+def _norm_version(conn: sqlite3.Connection) -> int:
+    try:
+        return int(conn.execute("PRAGMA user_version").fetchone()[0])
+    except (sqlite3.Error, TypeError, ValueError):
+        return 0
+
+
 def _ensure_norm_version(conn: sqlite3.Connection) -> None:
     """Invalidate persisted norm columns when the normalization algorithm changes."""
-    try:
-        current = int(conn.execute("PRAGMA user_version").fetchone()[0])
-    except (sqlite3.Error, TypeError, ValueError):
-        return
-    if current >= _NORM_VERSION:
+    if _norm_version(conn) >= _NORM_VERSION:
         return
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -1999,6 +2012,10 @@ def set_body_html(
 ) -> bool:
     """Write only the body_html column, with the same no-overwrite guard as set_body."""
     body_html = html_sanitize.sanitize_body_html(body_html) or ""
+    if not body_html.strip():
+        # Upstream HTML that sanitizes to nothing is not a usable backfill:
+        # report False so the caller does not count it or burn its --limit budget.
+        return False
     cur = conn.execute(
         "UPDATE analyzed_articles SET body_html = ?"
         " WHERE article_id = ? AND (body_html IS NULL OR body_html = '')",

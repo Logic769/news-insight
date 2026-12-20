@@ -19,6 +19,8 @@ _ALLOWED_TAGS = {
     "table", "thead", "tbody", "tr", "th", "td", "a", "img", "hr", "span", "div",
 }
 _DROP_CONTENT_TAGS = {"script", "style", "iframe", "object", "embed", "template", "svg", "math"}
+_VOID_DROP_TAGS = {"embed"}
+_SELF_CLOSED_DROP_IGNORE = {"embed", "svg", "math"}
 _ALLOWED_ATTRS = {
     "a": {"href", "title"},
     "img": {"src", "alt", "title"},
@@ -53,7 +55,8 @@ class _Sanitizer(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
         if tag in _DROP_CONTENT_TAGS:
-            self._drop_stack.append(tag)
+            if tag not in _VOID_DROP_TAGS:
+                self._drop_stack.append(tag)
             return
         if self._drop_stack or tag not in _ALLOWED_TAGS:
             return
@@ -64,7 +67,10 @@ class _Sanitizer(HTMLParser):
         if tag in _DROP_CONTENT_TAGS:
             # HTMLParser treats <script/> as self-closing but still emits the
             # following text until the matching close; keep dropping it.
-            self._drop_stack.append(tag)
+            # Void/foreign self-closing tags (embed/svg/math) have no close tag,
+            # so pushing them would drop the rest of the document.
+            if tag not in _SELF_CLOSED_DROP_IGNORE:
+                self._drop_stack.append(tag)
             return
         if self._drop_stack or tag not in _ALLOWED_TAGS:
             return

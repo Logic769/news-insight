@@ -100,6 +100,19 @@ def main() -> int:
     try:
         settings.data_dir.mkdir(parents=True, exist_ok=True)
         db.init_db(settings.db_path)
+        # We hold ANALYZE_LOCK, so no other process is running a batch.  An API
+        # worker started while a CLI held the lock skips stale-job recovery;
+        # once the lock is ours, perform it here so interrupted jobs do not
+        # linger as queued forever.
+        conn = db.connect(settings.db_path)
+        try:
+            stale = db.mark_stale_jobs_failed(conn)
+            if stale:
+                logging.getLogger("news_insight.main").warning(
+                    "CLI 标记 %d 个中断的旧分析任务为 failed", stale
+                )
+        finally:
+            conn.close()
         result = analyze_batch(
             settings, limit=args.limit, force=args.force, concurrency=args.concurrency
         )
