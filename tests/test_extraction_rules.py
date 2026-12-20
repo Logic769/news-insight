@@ -376,3 +376,115 @@ def test_range_end_uses_start_year_not_base_year():
         )
         field = {f.name: f for f in result.fields}["deadline"]
         assert field.value == "2027-01-10", schema.schema_id
+
+
+# ---- 延期/延长类公告：规则引擎与 normalize_deadline 取延长后的日期 -------------
+
+_EXT_SENTENCE = "课题申报截止时间将由2026年12月20日（24:00）延长至2027年1月8日（17:00），逾期不再受理。"
+
+
+def test_rules_engine_extension_takes_extended_date():
+    result = extract_with_rules(_schema(), _EXT_SENTENCE, dt.date(2026, 12, 18))
+    values = {f.name: f.value for f in result.fields}
+    assert values["deadline"] == "2027-01-08"
+    assert "2027年1月8日" in values["deadline_raw"]
+
+
+def test_normalize_deadline_extension_phrases():
+    base = dt.date(2026, 12, 18)
+    assert normalize_deadline(_EXT_SENTENCE, base) == "2027-01-08"
+    assert normalize_deadline("延长至2027年1月8日（17:00）", base) == "2027-01-08"
+    assert normalize_deadline("原定截止时间为2026年12月20日，现延长至2027年1月8日", base) == "2027-01-08"
+    assert normalize_deadline("申报截止时间由2026年12月20日延期到2027年1月8日", base) == "2027-01-08"
+    assert normalize_deadline("截止时间调整为2027年1月8日", base) == "2027-01-08"
+
+
+def test_pick_range_extension_prefers_extended_date():
+    from app.extraction import _pick_range
+
+    # 左端保留原日期 A 作为右端补年份的锚点，右端 B 才是截止日
+    assert _pick_range(_EXT_SENTENCE) == ("2026年12月20日", "2027年1月8日")
+    assert _pick_range("延长至2027年1月8日（17:00）") == ("2027年1月8日", "2027年1月8日")
+    # 截止另行通知、评审延长的分句不算截止
+    assert _pick_range("截止时间另行通知，评审时间延长至2026年3月5日") is None
+
+
+def test_rules_engine_ignores_review_extension_when_deadline_pending():
+    body = "截止时间另行通知，评审时间延长至2026年3月5日。"
+    result = extract_with_rules(_schema(), body, dt.date(2026, 2, 1))
+    assert "deadline" not in {f.name for f in result.fields}
+
+
+def test_extension_right_end_without_year_uses_left_year():
+    """「由2026年12月20日延长至1月8日」：右端缺年份时按左端年份补齐并跨年。"""
+    body = "截止时间由2026年12月20日延长至1月8日，逾期不再受理。"
+    result = extract_with_rules(_schema(), body, dt.date(2026, 3, 1))
+    assert {f.name: f.value for f in result.fields}["deadline"] == "2027-01-08"
+    assert normalize_deadline(body, dt.date(2026, 3, 1)) == "2027-01-08"
+    assert normalize_deadline(body, None) == "2027-01-08"
+
+
+def test_extension_across_sentence_and_filler_clauses():
+    base = dt.date(2026, 12, 18)
+    assert normalize_deadline("原定截止时间为2026年12月20日。现延长至2027年1月8日", base) == "2027-01-08"
+    assert (
+        normalize_deadline("原定截止时间为2026年12月20日，经研究决定，现延长至2027年1月8日", base)
+        == "2027-01-08"
+    )
+    assert normalize_deadline("报名截止时间原为2026年12月20日，现延长至2027年1月8日", base) == "2027-01-08"
+
+
+def test_extension_activity_only_text_is_not_deadline():
+    from app.extraction import _pick_range
+
+    body = "评审时间延长至2027年1月8日，具体安排另行通知。"
+    assert _pick_range(body) is None
+    result = extract_with_rules(_schema(), body, dt.date(2026, 12, 18))
+    assert "deadline" not in {f.name for f in result.fields}
+
+
+def test_extension_ignores_non_extension_words_and_activity_clause():
+    from app.extraction import _extension_match, _pick_range
+
+    # 「截至」不是截止语义；会议推迟也不是截止时间延长
+    assert _extension_match("截至2026年12月20日，会议推迟至2027年1月8日") is None
+    assert _extension_match("截止时间为2026年12月20日，会议推迟至2027年1月8日") is None
+    # 「整改到」「拖延至」「修改至」不是延期动词
+    assert _extension_match("整改到2026年12月20日") is None
+    assert _extension_match("拖延至2027年1月8日") is None
+    assert _extension_match("截止时间修改至2027年1月8日") is None
+    assert _extension_match("方案更改至2027年1月8日") is None
+    assert _pick_range("整改到2026年12月20日") is None
+    # 另起话题的句子不继承前句的「截止」语境
+    assert (
+        _extension_match("截止时间为2026年12月20日。发放时间延期至2027年1月8日") is None
+    )
+    assert (
+        normalize_deadline("截止时间为2026年12月20日。发放时间延期至2027年1月8日", dt.date(2026, 12, 1))
+        == "2026-12-20"
+    )
+
+
+def test_extension_delay_synonym_and_cross_segment_source_year():
+    from app.extraction import _pick_range
+
+    base = dt.date(2026, 3, 1)
+    # 「延迟」与「延长」同义
+    assert normalize_deadline("截止时间由2026年12月20日延迟至2027年1月8日", base) == "2027-01-08"
+    assert normalize_deadline("截止时间延迟至1月8日", dt.date(2026, 12, 18)) == "2027-01-08"
+    # 匹配分句没写原日期 A：用前一个带「截止」语义分句里的最后一个日期补年份
+    body = "原定截止时间为2026年12月20日，现延长至1月8日"
+    assert normalize_deadline(body, base) == "2027-01-08"
+    result = extract_with_rules(_schema(), body, base)
+    assert {f.name: f.value for f in result.fields}["deadline"] == "2027-01-08"
+    assert _pick_range(body) == ("2026年12月20日", "1月8日")
+    assert normalize_deadline("原定截止时间为2026年12月20日，现延长至1月底", base) == "2027-01-31"
+
+
+def test_extension_variants_colon_paren_and_month_end():
+    base = dt.date(2026, 12, 18)
+    assert normalize_deadline("截止时间延长至：2027年1月8日", base) == "2027-01-08"
+    assert normalize_deadline("截止时间延长至（2027年1月8日）", base) == "2027-01-08"
+    assert normalize_deadline("截止时间延长至2027年1月底", base) == "2027-01-31"
+    assert normalize_deadline("截止时间由2026年12月20日延长至1月底", base) == "2027-01-31"
+    assert normalize_deadline("决定延长申报截止时间至2027年1月8日", base) == "2027-01-08"
