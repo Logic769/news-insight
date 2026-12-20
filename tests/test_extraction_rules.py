@@ -463,6 +463,22 @@ def test_extension_ignores_non_extension_words_and_activity_clause():
         normalize_deadline("截止时间为2026年12月20日。发放时间延期至2027年1月8日", dt.date(2026, 12, 1))
         == "2026-12-20"
     )
+    # 材料名里的「实施」不是活动主题：实施方案报送时间延长仍算截止延期
+    assert (
+        normalize_deadline(
+            "申报截止时间为2026年12月20日，现将实施方案报送时间延长至2027年1月8日",
+            dt.date(2026, 12, 18),
+        )
+        == "2027-01-08"
+    )
+    # 真正换题的「补贴发放时间延期」仍不继承截止语境
+    assert (
+        normalize_deadline(
+            "申报截止时间为2026年12月20日，补贴发放时间延期至2027年1月8日",
+            dt.date(2026, 12, 18),
+        )
+        == "2026-12-20"
+    )
 
 
 def test_extension_delay_synonym_and_cross_segment_source_year():

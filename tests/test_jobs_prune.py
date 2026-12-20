@@ -315,3 +315,36 @@ def test_job_keeps_analyze_lock_until_status_is_written(settings, monkeypatch):
         assert lock_state.get("held") is True
     finally:
         manager.shutdown()
+
+
+def test_prune_dry_run_on_old_database_missing_tables_is_safe(settings):
+    """旧库缺表时预览不抛 no such table、不写库，明确提示先初始化。"""
+    import sqlite3 as _sqlite3
+
+    conn = _sqlite3.connect(str(settings.db_path))
+    conn.execute("CREATE TABLE analyzed_articles (article_id TEXT PRIMARY KEY, analyzed_at TEXT)")
+    conn.execute("INSERT INTO analyzed_articles VALUES ('old1', '2000-01-01 00:00:00')")
+    conn.commit()
+    conn.close()
+    before = settings.db_path.read_bytes()
+    dry = prune(settings, days=90, dry_run=True)
+    assert dry["skipped"] is True and "尚未初始化" in dry["reason"]
+    assert "notification_reads" in dry["missing_tables"]
+    assert settings.db_path.read_bytes() == before
+
+
+def test_two_apps_use_independent_lock_paths(tmp_path, monkeypatch):
+    """同一进程多次 create_app：各 app 的锁绑定各自的 data_dir，互不覆盖。"""
+    from app.main import create_app
+    from app.settings import load_settings
+
+    monkeypatch.setenv("NEWS_SOURCE_MODE", "demo")
+    monkeypatch.setenv("LLM_API_KEY", "")
+    dir_a, dir_b = tmp_path / "a", tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    app_a = create_app(replace(load_settings(), data_dir=dir_a))
+    app_b = create_app(replace(load_settings(), data_dir=dir_b))
+    assert app_a.state.analyze_lock._path().parent == dir_a
+    assert app_b.state.analyze_lock._path().parent == dir_b
+    assert app_a.state.analyze_lock._path() != app_b.state.analyze_lock._path()

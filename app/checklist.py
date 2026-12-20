@@ -102,7 +102,9 @@ def _digit_signature(text: str) -> str:
     return "|".join(str(int(d)) for d in re.findall(r"\d+", text))
 
 
-_PHONE_TOKEN_RE = re.compile(r"(?:1[3-9]\d{9}|\d{3,4}[- ]?\d{6,8})")
+# 两侧数字边界：长编号「0571588829991」不能被截成 12 位当成电话，真实电话
+# 后面跟「分机123」仍能命中（分机前不是数字）。
+_PHONE_TOKEN_RE = re.compile(r"(?<!\d)(?:1[3-9]\d{9}|\d{3,4}[- ]?\d{6,8})(?!\d)")
 
 
 def _token_supported(token: str, evidence: str) -> bool:

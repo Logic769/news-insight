@@ -88,6 +88,22 @@ def _dry_run(settings: Settings, retention: int) -> dict:
     conn = sqlite3.connect(target, uri=True)
     conn.row_factory = sqlite3.Row
     try:
+        existing_tables = {
+            str(row[0])
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        missing = [name for name in _DRY_RUN_TABLES if name not in existing_tables]
+        if missing:
+            # 旧版本创建的库还没跑过 init_db：预览不能迁移（会写库），也不能像
+            # 旧实现那样直接查不存在的表抛 no such table，明确提示先初始化。
+            return {
+                "skipped": True,
+                "reason": f"数据库尚未初始化（缺少表 {', '.join(missing)}），请先运行 init",
+                "retention_days": retention,
+                "missing_tables": missing,
+            }
         result = db.prune_old_data(conn, retention_days=retention, dry_run=True)
     except sqlite3.OperationalError as exc:
         if db.is_readonly_error(exc):

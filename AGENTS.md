@@ -306,7 +306,7 @@ GET /v1/articles、/v1/articles/{id}、/v1/articles/{id}/checklist、/v1/extract
 - 字段 `type` 目前支持 `string` / `date` / `array`（`materials` 这类清单字段输出字符串数组）；
 - `date` 字段默认按截止日期语义归一：原文是「A 至 B」区间时取右端，早于发布日 180 天以上视为跨年并推进一年。例外是生效日期类字段（字段名 `effective_date`，或 schema 里显式写 `"past_ok": true`）：它们允许早于发布日，不推进年份；原文没写年份（「自1月1日起施行」）时采信模型给出的完整日期，但要求它是合法日历日期、模型月日与原文一致且年份与发布日相差不超过一年；原文是相对日期（「自发布之日起30日内」等没有月日可对齐）时一律按发布时间重算，否则退回按原文重算并降级可信度。新增同类字段必须显式加 `past_ok`，否则会自动继承截止日期的跨年启发（`past_ok` 只关闭单日期与「日」省略形式的过去日期保护，区间右端仍按左端年份补齐）；
 - `deadline` 的日期归一与区间取右端逻辑在 `extraction.py`：左端写了完整年月日、右端只写「M月D日」时，右端年份按左端补齐（补出来早于左端就推进一年，`past_ok` 也不例外），不套用基于发布日的 180 天启发；左端没有完整日期时才回退到按发布日推断。schema 描述里写的「原文为起止区间时取区间结束日期」是行为约定，改代码要同步改描述。
-- 延期/延长类表述（「由 A 延长至 B」「截止时间延期至 B」「截止时间调整为 B」）取延长/调整后的 B：`_extension_match()` 按逗号切分分句匹配 `_EXTENSION_RE`（动词只收明确词形：延长/延期/延迟/推迟/顺延/延后/延至/延到 + 可选至/到/为，调整/变更 + 至/到/为，或改为/改至/改到；「整改到」「拖延至」「修改至」「更改至」不算），返回 `_Extension(source=A, target=B, raw)`；匹配分句本身没写 A 时取前文带「截止」语义分句里最后一个日期作为 A；B 缺年份时交给 `_resolve_range_end(A, B, base)` 按 A 的年份补齐（补出来早于 A 就推进一年，支持「M月底」）。LLM 路径在 `_pick_range()`（返回 `(A, B)`）与 `normalize_deadline()` 最前面处理，规则引擎在 `extract_with_rules()` 里优先于区间分支（B 解析失败时不回退到第一个日期分支）。采信条件：延长分句自带「截止」语义（`_EXTENSION_HINT_RE`，刻意不含「截至」）；或前文（可跨句、可跨「现/经研究决定」等无日期分句）出现过「截止」语义且本分句不含评审/培训/会议等其他活动词（`_OTHER_ACTIVITY_RE`）；跨句只在下一句以延续词（现/经/决定/延期/延长/调整等，`_CONTINUATION_RE`）开头时继承前句语境，「截止时间为 A。发放时间延期至 B」这类另起话题的句子不继承；整段文本完全没有「截止」语义时，本分句不含其他活动词也采信。`SYSTEM_PROMPT` 规则 6 同步写明延期类表述取 B。
+- 延期/延长类表述（「由 A 延长至 B」「截止时间延期至 B」「截止时间调整为 B」）取延长/调整后的 B：`_extension_match()` 按逗号切分分句匹配 `_EXTENSION_RE`（动词只收明确词形：延长/延期/延迟/推迟/顺延/延后/延至/延到 + 可选至/到/为，调整/变更 + 至/到/为，或改为/改至/改到；「整改到」「拖延至」「修改至」「更改至」不算），返回 `_Extension(source=A, target=B, raw)`；匹配分句本身没写 A 时取前文带「截止」语义分句里最后一个日期作为 A；B 缺年份时交给 `_resolve_range_end(A, B, base)` 按 A 的年份补齐（补出来早于 A 就推进一年，支持「M月底」）。LLM 路径在 `_pick_range()`（返回 `(A, B)`）与 `normalize_deadline()` 最前面处理，规则引擎在 `extract_with_rules()` 里优先于区间分支（B 解析失败时不回退到第一个日期分支）。采信条件：延长分句自带「截止」语义（`_EXTENSION_HINT_RE`，刻意不含「截至」）；或前文（可跨句、可跨「现/经研究决定」等无日期分句）出现过「截止」语义且本分句不含「活动词 + 时间/延期动词」组合（评审/培训/会议/发放/实施等 + 时间/日期/期限/延期等，`_OTHER_ACTIVITY_RE`；材料名「实施方案」不算换题）；跨句只在下一句以延续词（现/经/决定/延期/延长/调整等，`_CONTINUATION_RE`）开头时继承前句语境，「截止时间为 A。发放时间延期至 B」这类另起话题的句子不继承；整段文本完全没有「截止」语义时，本分句不含其他活动词也采信。`SYSTEM_PROMPT` 规则 6 同步写明延期类表述取 B。
 
 ### 6.3 加分类 / 加标签 / 加 schema 的标准流程
 
@@ -441,7 +441,7 @@ docker compose run --rm insight python -m app <子命令> [args]
 | 子命令 | 说明 |
 | --- | --- |
 | `analyze --limit 10 [--force] [--concurrency 100]` | 跑一批分析；结束后自动执行一次 prune（失败只记日志） |
-| `prune [--days 90] [--dry-run] [--vacuum]` | 删除超过保留期的分析结果；先 dry-run 看数量 |
+| `prune [--days 90] [--dry-run] [--vacuum]` | 删除超过保留期的分析结果；先 dry-run 看数量（只读打开现有库，不跑 init_db 迁移；缺表旧库提示先 init） |
 | `init` | 只建库建表 |
 | `backfill-bodies [--limit 500] [--batch 50]` | 给历史行补 `analyzed_articles.body` 与 `body_html`：逐篇调上游 detail 取 `raw_content or content` 与 `body_html`，只 UPDATE 两列且不覆盖已有值，不重跑模型、不改 `analyzed_at`；可重复执行（只挑任一侧为空的行），单篇失败不中断整批，打印 `{"filled","html_filled","failed","skipped","remaining"}`；`demo` 模式直接拒绝（不许碰网络）；候选与分批都按「最新优先 + `article_id` 兜底」取，因此死链不会永久占住小 `--limit` 窗口；每批先取回全部正文再开写事务，网络请求期间不持有未提交事务 |
 | `backfill-industries [--limit 500] [--workers N]` | 给历史行补受控行业：只写 `industry`/`industry_confidence`/`industry_engine`，不重跑标签/抽取/清单；可重复执行（只挑 `industry` 为空的行），打印 `{"scanned","analyzed","skipped","errors","remaining","engines"}` |
@@ -515,7 +515,7 @@ docker compose run --rm insight python -m app prune --vacuum
 | `test_checklist.py` | 规则顺序、缺字段跳过、verified 传递、列表扁平化、上限保留截止项、LLM 丢弃不可定位/编造事实/过短依据、数字子序列误判、引擎降级、缺清单补生成、JSON 损坏 |
 | `test_pipeline.py` | demo 端到端、重跑跳过、`field` 与 `due_before` 正交、空正文不入库、单篇失败不拖垮、失败提交只记已提交数、auto 回退原因写入 runs |
 | `test_concurrency.py` | 并发批次全部分析、小批量仍全部提交、`commit=False` 真正延迟提交 |
-| `test_jobs_prune.py` | job 执行与结果、队列上限 429、锁占用快速失败、stale job 标记与复用、job 持锁至终态写入、prune 各表 dry-run/真删、dry-run 只读不迁移、保留 0 天 |
+| `test_jobs_prune.py` | job 执行与结果、队列上限 429、锁占用快速失败、stale job 标记与复用、job 持锁至终态写入、prune 各表 dry-run/真删、dry-run 只读不迁移、缺表旧库预览安全、多 app 锁路径独立、保留 0 天 |
 | `test_llm.py` | 429 重试成功、非对象 JSON 重试、401 不重试 |
 | `test_news_client.py` | `published_desc`、page_size 不超过上游 100、live 报错、auto 回退记录原因、分页、坏 `total_pages`、坏 `content_length`、详情异常不崩、4xx 不回退、去重、详情覆盖顺序 |
 | `test_search.py` | 检索层纯逻辑（`:memory:` 直插数据）：候选截断前按最新定序且保留最新 N 行、`published_at` 为空时按 `analyzed_at` 参与定序、短语映射闭集标签、子片段权重低于整词、空查询、未知词回落字面检索、标签命中压过纯正文命中、分数有界 `[0,1]`、无信号被过滤、按类分组且类内降序、未知词空 groups、正文命中不跨类复制、`per_category` 截断但 `count` 报全量、`categories` 过滤、默认不返回 body 且按需返回、`matched_tags`/`terms` 可排障、非 ASCII 大小写（Ärger/ÖBB/MÜLLER）不敏感、`\u2003`/`\u2009`/`\u2028` 等窄空格被折掉、同一处文本只计一次（含重叠出现）、`matched_terms` 不含被长形态吃掉的形态、高频短词记账不退化成 O(n²)、候选集截断只在真丢行时告警 |

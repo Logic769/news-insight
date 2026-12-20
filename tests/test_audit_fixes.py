@@ -194,6 +194,8 @@ def test_checklist_fact_token_requires_numeric_boundary():
     # 逐个候选号码比较：分机号不能被拼进号码；两个独立编号也不能被拼成号码。
     assert _token_supported("010-58882999", "咨询电话：010-58882999，分机123。") is True
     assert _token_supported("01058882999", "区域编号010，项目编码58882999。") is False
+    # 数字边界：长编号不能被截成 12 位当成电话
+    assert _token_supported("0571-58882999", "项目编号：0571588829991。") is False
 
 
 def test_checklist_input_accepts_project_category_without_legacy_tag():

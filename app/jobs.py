@@ -36,8 +36,12 @@ _SUBMIT_BUSY_TIMEOUT_MS = 3000
 
 
 class JobManager:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, lock: ProcessFileLock | None = None) -> None:
         self.settings = settings
+        # 每个 app/JobManager 持有自己的锁实例（路径绑定本实例的 data_dir）：
+        # 同一进程多次 create_app 时，不会因为全局 ANALYZE_LOCK 被后一次
+        # bind_data_dir 改写而让先创建的 app 锁到别的目录。
+        self._lock = lock or ProcessFileLock(data_dir=settings.data_dir)
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="analyze-job")
         self._submit_lock = threading.Lock()
 
@@ -46,7 +50,7 @@ class JobManager:
         # 多 worker 下每个进程都会启动；只有拿到分析锁的进程才能确认没有
         # 其他 worker 正在跑批次，此时标记 stale 才安全。拿不到锁就跳过，
         # 避免滚动重启/崩溃重生时把别人正在运行的 job 误标为 failed。
-        if not ANALYZE_LOCK.acquire(blocking=False):
+        if not self._lock.acquire(blocking=False):
             LOG.info("已有分析批次在运行，跳过中断任务标记")
             return
         try:
@@ -67,7 +71,7 @@ class JobManager:
             finally:
                 conn.close()
         finally:
-            ANALYZE_LOCK.release()
+            self._lock.release()
 
     def shutdown(self) -> None:
         self._executor.shutdown(wait=False, cancel_futures=True)
@@ -128,7 +132,7 @@ class JobManager:
         # 「进程重启，任务中断」的错误文案。锁覆盖整个生命周期即可消除该竞态。
         # 不用阻塞等待：同步 /v1/analyze 正在跑长批时，job 若一直等锁会长时间
         # 显示 running。直接失败，语义与同步端点的 409 对齐。
-        if not ANALYZE_LOCK.acquire(blocking=False):
+        if not self._lock.acquire(blocking=False):
             self._finish_failed(job_id, JobQueueFull("已有分析任务在运行，请稍后重试"))
             return
         try:
@@ -148,7 +152,7 @@ class JobManager:
             finally:
                 conn.close()
         finally:
-            ANALYZE_LOCK.release()
+            self._lock.release()
         # 每批成功后顺手清理过期数据，长驻服务无需等重启
         try:
             prune(self.settings)

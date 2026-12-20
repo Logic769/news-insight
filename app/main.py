@@ -22,7 +22,8 @@ from starlette.concurrency import run_in_threadpool
 
 from app import __version__, accounts, auth, checklist_service, db, recommend, wire
 from app.extraction import load_schemas
-from app.jobs import ANALYZE_LOCK, JobManager, JobQueueFull
+from app.jobs import ANALYZE_LOCK, JobManager, JobQueueFull  # noqa: F401 - ANALYZE_LOCK re-exported for callers/tests
+from app.lockfile import ProcessFileLock
 from app.news_client import NewsClient, UpstreamError
 from app.pipeline import analyze_batch, connect
 from app.prune import prune
@@ -320,7 +321,7 @@ async def lifespan(app: FastAPI):
             LOG.info("已创建初始管理员: %s", admin_user["username"])
     except Exception:
         LOG.exception("初始化管理员失败（不影响服务启动）")
-    manager = JobManager(settings)
+    manager = JobManager(settings, lock=app.state.analyze_lock)
     manager.start()
     app.state.jobs = manager
     try:
@@ -341,9 +342,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.settings = settings or load_settings()
-    # The lock is a module-global but its path must follow the (injectable)
-    # Settings.data_dir, not the process DATA_DIR env var (tests / embedded use).
-    ANALYZE_LOCK.bind_data_dir(app.state.settings.data_dir)
+    # 每个 app 持有独立的锁实例，路径绑定本 app 的 Settings.data_dir：同一进程
+    # 多次 create_app（嵌入式/测试）时不会因为全局 ANALYZE_LOCK 被后一次改写
+    # 而让先创建的 app 锁到别的目录。同一 data_dir 的不同实例仍通过文件锁互斥。
+    app.state.analyze_lock = ProcessFileLock(data_dir=app.state.settings.data_dir)
 
     @app.middleware("http")
     async def auth_middleware(request: Request, call_next):
@@ -1285,7 +1287,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict:
         _require_operator(request)
         s: Settings = app.state.settings
-        if not ANALYZE_LOCK.acquire(blocking=False):
+        lock = app.state.analyze_lock
+        if not lock.acquire(blocking=False):
             raise HTTPException(status_code=409, detail="已有分析或清单生成任务在运行，请稍后再试")
         try:
             result = analyze_batch(s, limit=limit, force=force)
@@ -1305,7 +1308,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             LOG.exception("分析失败")
             raise HTTPException(status_code=502, detail=f"分析失败，内部错误: {type(exc).__name__}") from exc
         finally:
-            ANALYZE_LOCK.release()
+            lock.release()
         # 清理是维护动作：失败只记日志，不能把已成功的分析结果改写成 502。
         try:
             prune(s)
@@ -1645,7 +1648,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _require_operator(request)
         # 清单生成会调用 LLM，和批量分析共用同一把非阻塞锁：既防重复烧 token，
         # 也避免多个并发 force 请求把上游打满。拿不到锁时明确返回 409。
-        if not ANALYZE_LOCK.acquire(blocking=False):
+        lock = app.state.analyze_lock
+        if not lock.acquire(blocking=False):
             raise HTTPException(status_code=409, detail="已有分析或清单生成任务在运行，请稍后再试")
         try:
             # 等锁期间可能已有别的请求生成完成，或批处理完成重分类并删除了旧清单：
@@ -1693,7 +1697,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             finally:
                 conn.close()
         finally:
-            ANALYZE_LOCK.release()
+            lock.release()
         if checklist is None:  # pragma: no cover - save_checklist 成功时不会发生
             raise HTTPException(status_code=500, detail="清单已生成但读取失败")
         return _checklist_data(row, checklist)
