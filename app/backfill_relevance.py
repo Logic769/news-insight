@@ -56,7 +56,17 @@ def backfill_relevance(settings: Settings, *, limit: int = 500, workers: int | N
         rows = _missing_relevance(conn, limit)
         scanned = len(rows)
         if not rows:
-            return {"scanned": 0, "analyzed": 0, "skipped": 0, "errors": 0, "remaining": 0, "engines": {}}
+            remaining = conn.execute(
+                "SELECT COUNT(*) FROM analyzed_articles WHERE relevance_score IS NULL"
+            ).fetchone()[0]
+            return {
+                "scanned": 0,
+                "analyzed": 0,
+                "skipped": 0,
+                "errors": 0,
+                "remaining": int(remaining),
+                "engines": {},
+            }
         workers = workers if workers is not None else settings.analyze_concurrency
         workers = max(1, min(int(workers), 100, len(rows)))
         LOG.info("待回填语义相关性 %d 篇，并发=%d", len(rows), workers)
@@ -79,6 +89,13 @@ def backfill_relevance(settings: Settings, *, limit: int = 500, workers: int | N
                         LOG.exception("语义相关性评分失败 %s", row["article_id"])
                         errors += 1
         for article_id, hit in results:
+            if llm.available and hit.engine == "rules":
+                # score_relevance falls back to a rule score on a transient
+                # LLM error; set_relevance only fills NULL rows, so persisting
+                # that would pin a low-quality score forever.  Treat as failed.
+                errors += 1
+                LOG.warning("语义相关性 LLM 失败，跳过不落规则分 %s", article_id)
+                continue
             if db.set_relevance(
                 conn,
                 article_id=article_id,

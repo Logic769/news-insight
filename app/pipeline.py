@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -40,10 +40,12 @@ class _ChecklistRegen:
 
 def _checklist_regen_source(conn, art) -> _ChecklistRegen | None:
     """Read what a missing checklist needs, on the main thread (SQLite owner)."""
+    # The common case is an already-analysed article that still has its checklist:
+    # check that cheaply first, otherwise every skipped row pays for a full get_article.
+    if db.get_checklist(conn, art.id) is not None:
+        return None
     detail = db.get_article(conn, art.id)
     if not detail:
-        return None
-    if db.get_checklist(conn, art.id) is not None:
         return None
     source = checklist_service.checklist_input_from_detail(detail)
     if source is None:
@@ -217,8 +219,8 @@ def _persist_result(conn, result: _AnalysisResult) -> None:
             db.save_checklist(conn, article_id=art.id, engine=engine, items=items, commit=False)
         except Exception:  # 清单是派生视图，失败不影响已抽取事实
             LOG.exception("保存申报清单失败 %s", art.id)
-    elif not any(h.tag_id == "project_application" for h in result.hits):
-        # 只有本次打标也确认不再命中时才作废旧清单，避免抽取抖动误删
+    elif not _is_project_application(result):
+        # 只有本次分类/打标也确认不再命中时才作废旧清单，避免抽取抖动误删
         try:
             if db.get_checklist(conn, art.id) is not None:
                 db.delete_checklist(conn, art.id, commit=False)
@@ -240,15 +242,28 @@ def _persist_result(conn, result: _AnalysisResult) -> None:
             LOG.exception("保存站内通知失败 %s", art.id)
 
 
+def _is_project_application(result: _AnalysisResult) -> bool:
+    """Checklist/notification eligibility after the category router.
+
+    A non-empty category is authoritative: the shared ``project_application`` tag
+    is also whitelisted for talent_application / enterprise_certification and
+    must not turn those categories into project applications.  Fall back to the
+    tag only for the legacy no-category single-stage path.
+    """
+    if result.category:
+        return result.category == "project_application"
+    return any(
+        h.tag_id == "project_application" and (h.confidence or 0) > 0 for h in result.hits
+    )
+
+
 def _is_project_notice(result: _AnalysisResult) -> bool:
     """判断一条分析结果是否值得提醒。
 
     标签引擎允许模型返回 confidence=0 的标签（表示「看到了但不确信」），这种标签
     在检索层已被 e7a54e3 视为无信号；提醒同样不能因为零置信度标签点亮红点。
     """
-    return result.category == "project_application" or any(
-        h.tag_id == "project_application" and (h.confidence or 0) > 0 for h in result.hits
-    )
+    return _is_project_application(result)
 
 
 def analyze_batch(
@@ -290,7 +305,18 @@ def analyze_batch(
         conn.execute("UPDATE runs SET mode = ? WHERE id = ?", (mode, run_id))
         conn.commit()
 
-        articles = client.hydrate_bodies(articles, mode)
+        # hydrate_bodies deduped live rows by id before; now that we only
+        # hydrate unanalyzed ones, dedupe the original list here as well so a
+        # pagination-jitter duplicate cannot enter pending/regen twice.
+        unique_articles: list[Any] = []
+        seen_article_ids: set[str] = set()
+        for art in articles:
+            if art.id and art.id in seen_article_ids:
+                continue
+            if art.id:
+                seen_article_ids.add(art.id)
+            unique_articles.append(art)
+        articles = unique_articles
 
         scanned = len(articles)
         engine_counts = {"llm": 0, "rules": 0}
@@ -301,6 +327,11 @@ def analyze_batch(
             LOG.warning(note)
 
         analyzed_set = set() if force else db.analyzed_ids(conn)
+        # Only hydrate articles that will actually enter the analysis queue.  The
+        # old order fetched detail for every already-analysed row in the batch
+        # (a full upstream round-trip per row) just to skip it afterwards.
+        to_hydrate = [art for art in articles if art.id and art.title and art.id not in analyzed_set]
+        hydrated_by_id = {art.id: art for art in client.hydrate_bodies(to_hydrate, mode)} if to_hydrate else {}
         pending: list[Any] = []
         regen_pending: list[_ChecklistRegen] = []
         for art in articles:
@@ -314,13 +345,14 @@ def analyze_batch(
                     regen_pending.append(regen)
                 skipped += 1
                 continue
-            if not art.body_ok or not art.body.strip():
+            current = hydrated_by_id.get(art.id, art)
+            if not current.body_ok or not current.body.strip():
                 # 只拿标题打标会把「确无截止日」永久定档：宁可这次不入库，让下次自然重试
                 errors += 1
                 error_notes.append(f"{art.id}: 正文缺失，待重试")
                 LOG.warning("正文缺失，跳过分析（不入库，下次重试） %s", art.id)
                 continue
-            pending.append(art)
+            pending.append(current)
 
         if regen_pending:
             # 历史文章缺清单不应串行阻塞整批：与正常分析共用同一并发池的容量。
@@ -361,45 +393,67 @@ def analyze_batch(
 
         LOG.info("开始分析 %d 篇，并发=%d", len(pending), workers)
         executor: ThreadPoolExecutor | None = None
-        if workers == 1 or len(pending) <= 1:
-            results_iter = (
-                _analyze_one(settings, llm, tags, schemas, art, categories, industries)
-                for art in pending
-            )
-        else:
-            executor = ThreadPoolExecutor(max_workers=min(workers, len(pending)))
-            analyze_futures = [
-                executor.submit(_analyze_one, settings, llm, tags, schemas, art, categories, industries)
-                for art in pending
-            ]
-            results_iter = (f.result() for f in as_completed(analyze_futures))
-
         uncommitted = 0
         done = 0
-        try:
-            for result in results_iter:
-                done += 1
-                if result.tag_engine:
-                    engine_counts[result.tag_engine] = engine_counts.get(result.tag_engine, 0) + 1
-                if result.error is not None:
+
+        def _commit_progress() -> None:
+            nonlocal uncommitted, analyzed_committed
+            if uncommitted:
+                conn.commit()
+                analyzed_committed = analyzed
+                uncommitted = 0
+            elif conn.in_transaction:
+                # A failed _persist_result leaves the outer BEGIN open (the
+                # savepoint only rolls back the article).  End that empty
+                # transaction before blocking on LLM, or the write lock stays.
+                conn.rollback()
+
+        def _consume_result(result: _AnalysisResult) -> None:
+            nonlocal done, analyzed, errors, uncommitted
+            done += 1
+            if result.tag_engine:
+                engine_counts[result.tag_engine] = engine_counts.get(result.tag_engine, 0) + 1
+            if result.error is not None:
+                errors += 1
+                error_notes.append(f"{result.article.id}: {result.error}")
+                LOG.error("分析文章失败 %s: %s", result.article.id, result.error)
+            else:
+                try:
+                    _persist_result(conn, result)
+                    analyzed += 1
+                    uncommitted += 1
+                except Exception as exc:  # savepoint rolls back this article only
                     errors += 1
-                    error_notes.append(f"{result.article.id}: {result.error}")
-                    LOG.error("分析文章失败 %s: %s", result.article.id, result.error)
-                else:
-                    try:
-                        _persist_result(conn, result)
-                        analyzed += 1
-                        uncommitted += 1
-                    except Exception as exc:  # savepoint rolls back this article only
-                        errors += 1
-                        error_notes.append(f"{result.article.id}: 落库失败: {exc}")
-                        LOG.exception("落库失败 %s", result.article.id)
-                if uncommitted >= settings.analyze_write_batch:
-                    conn.commit()
-                    analyzed_committed = analyzed
-                    uncommitted = 0
-                if done % 100 == 0:
-                    LOG.info("分析进度 %d/%d（成功 %d，失败 %d）", done, len(pending), analyzed, errors)
+                    error_notes.append(f"{result.article.id}: 落库失败: {exc}")
+                    LOG.exception("落库失败 %s", result.article.id)
+            if uncommitted >= settings.analyze_write_batch:
+                _commit_progress()
+            if done % 100 == 0:
+                LOG.info("分析进度 %d/%d（成功 %d，失败 %d）", done, len(pending), analyzed, errors)
+
+        try:
+            if workers == 1 or len(pending) <= 1:
+                for art in pending:
+                    # Serial path: commit any previous writes before the next LLM
+                    # call; otherwise one transaction would span the whole batch.
+                    _commit_progress()
+                    _consume_result(_analyze_one(settings, llm, tags, schemas, art, categories, industries))
+            else:
+                executor = ThreadPoolExecutor(max_workers=min(workers, len(pending)))
+                analyze_futures = [
+                    executor.submit(_analyze_one, settings, llm, tags, schemas, art, categories, industries)
+                    for art in pending
+                ]
+                remaining = set(analyze_futures)
+                while remaining:
+                    done_set, remaining = wait(remaining, timeout=0, return_when=FIRST_COMPLETED)
+                    if not done_set:
+                        # About to block on slow LLM futures: never hold the write
+                        # transaction (SQLite's single write lock) while waiting.
+                        _commit_progress()
+                        done_set, remaining = wait(remaining, return_when=FIRST_COMPLETED)
+                    for future in done_set:
+                        _consume_result(future.result())
         finally:
             if executor is not None:
                 executor.shutdown(wait=True)
@@ -423,6 +477,12 @@ def analyze_batch(
         }
     except Exception as exc:
         # 任何中途异常（详情补全、落库、提交）都要收尾 runs，避免永久“运行中”孤儿行。
+        try:
+            # Attach the run id so a failed job's auto-created runs row can be
+            # matched (admin_summary uses result.run_id to avoid double count).
+            exc.__dict__["run_id"] = run_id
+        except Exception:
+            pass
         try:
             conn.rollback()
         except Exception:

@@ -54,12 +54,21 @@ def _unlock_fd(fd: int) -> None:
 class ProcessFileLock:
     """线程锁 + 文件锁的组合锁，接口与 threading.Lock 的常用部分一致。"""
 
-    def __init__(self, filename: str = ".insight.analyze.lock") -> None:
+    def __init__(
+        self, filename: str = ".insight.analyze.lock", data_dir: str | Path | None = None
+    ) -> None:
         self._filename = filename
+        self._data_dir: Path | None = Path(data_dir) if data_dir is not None else None
         self._thread_lock = threading.Lock()
         self._fd: int | None = None
 
+    def bind_data_dir(self, data_dir: str | Path) -> None:
+        """Use the caller's Settings.data_dir instead of the DATA_DIR env var."""
+        self._data_dir = Path(data_dir)
+
     def _path(self) -> Path:
+        if self._data_dir is not None:
+            return self._data_dir / self._filename
         data_dir = os.environ.get("DATA_DIR") or "/app/data"
         return Path(data_dir) / self._filename
 

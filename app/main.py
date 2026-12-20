@@ -10,13 +10,15 @@ import hashlib
 import logging
 import sqlite3
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from app import __version__, accounts, auth, checklist_service, db, recommend, wire
 from app.extraction import load_schemas
@@ -31,8 +33,11 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 LOG = logging.getLogger("news_insight.main")
 
 _OPEN_PATHS = ("/health", "/docs", "/redoc", "/openapi.json")
+_MUST_CHANGE_ALLOWED = {"/v1/auth/me", "/v1/auth/password", "/v1/auth/logout"}
 LOGIN_MAX_ATTEMPTS = 5
 LOGIN_LOCK_MINUTES = 15
+LOGIN_MAX_FAILURES_PER_IP = 30
+LOGIN_MAX_FAILURES_PER_IP_TOTAL = 120
 # 相关度排序要在 Python 里用用户画像算完再切页，因此只能对固定候选池排序。
 # 超过这个窗口必须显式报错，不能像以前那样返回空页却仍报真实 total。
 RELEVANCE_CANDIDATE_LIMIT = 2000
@@ -114,8 +119,7 @@ def _record_search_quietly(
         # PRAGMA journal_mode=WAL（写操作）。库只读且原本不是 WAL 时，这两步都会抛
         # "attempt to write a readonly database" —— 放在 try 外面就等于只读部署下
         # 每次检索都 500，而「只读部署能跑」正是这个函数存在的理由之一。
-        conn = db.connect(settings.db_path)
-        conn.execute(f"PRAGMA busy_timeout={_RECORD_SEARCH_BUSY_TIMEOUT_MS}")
+        conn = db.connect(settings.db_path, busy_timeout_ms=_RECORD_SEARCH_BUSY_TIMEOUT_MS)
         return accounts.record_search(
             conn, user_id=user_id, query=query, result_count=result_count
         )
@@ -137,6 +141,31 @@ def _record_search_quietly(
             conn.close()
 
 
+def _record_history_quietly(settings: Settings, *, user_id: int, article_id: str) -> None:
+    """Record browse history without ever failing the article-detail read.
+
+    Mirrors _record_search_quietly: separate connection, 200ms busy_timeout and
+    all errors swallowed.  The old code wrote on the read connection, so a
+    read-only deployment returned 503 and write-lock contention could block a
+    GET for the full 30s busy_timeout.
+    """
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = db.connect(settings.db_path, busy_timeout_ms=_RECORD_SEARCH_BUSY_TIMEOUT_MS)
+        accounts.record_history(conn, user_id=user_id, article_id=article_id)
+    except sqlite3.OperationalError as exc:
+        message = str(exc).lower()
+        if "readonly" in message or "read-only" in message or "locked" in message or "busy" in message:
+            LOG.debug("只读/繁忙数据库，跳过浏览历史：%s", exc)
+        else:
+            LOG.warning("记录浏览历史失败（%s）：%s", type(exc).__name__, exc)
+    except Exception as exc:  # noqa: BLE001 - 留痕失败绝不能冒泡成 500
+        LOG.warning("记录浏览历史失败（%s）：%s", type(exc).__name__, exc)
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 # 写端点的锁等待上限（毫秒）。理由同 _RECORD_SEARCH_BUSY_TIMEOUT_MS：8 个 worker
 # 抢同一把 SQLite 写锁，默认 busy_timeout=30000 会让请求干等 30 秒再收到一个语义
 # 错误的 500。写端点拿不到锁就该快速失败并明确告诉客户端「稍后重试」。
@@ -145,9 +174,7 @@ _WRITE_BUSY_TIMEOUT_MS = 3000
 
 def _write_conn(settings: Settings) -> sqlite3.Connection:
     """写端点专用连接：把 busy_timeout 从 30s 压到 3s，失败快、语义清楚。"""
-    conn = db.connect(settings.db_path)
-    conn.execute(f"PRAGMA busy_timeout={_WRITE_BUSY_TIMEOUT_MS}")
-    return conn
+    return db.connect(settings.db_path, busy_timeout_ms=_WRITE_BUSY_TIMEOUT_MS)
 
 
 def _write_failure(exc: sqlite3.OperationalError) -> HTTPException | None:
@@ -314,6 +341,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.settings = settings or load_settings()
+    # The lock is a module-global but its path must follow the (injectable)
+    # Settings.data_dir, not the process DATA_DIR env var (tests / embedded use).
+    ANALYZE_LOCK.bind_data_dir(app.state.settings.data_dir)
 
     @app.middleware("http")
     async def auth_middleware(request: Request, call_next):
@@ -332,13 +362,48 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return await call_next(request)
         if path == "/v1/auth/login":
             return await call_next(request)
+        # No-auth deployments still must reject cross-site state-changing
+        # requests: a form POST has no custom header, so browsers cannot be
+        # stopped by CORS alone (e.g. /v1/analyze?limit=50 burns LLM quota).
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"} and not (
+            s.api_key or s.require_auth
+        ):
+            origin = request.headers.get("origin")
+            cross_site = request.headers.get("sec-fetch-site") == "cross-site"
+            if origin is not None:
+                if origin == "null":
+                    cross_site = True
+                else:
+                    try:
+                        origin_host = urlsplit(origin).netloc.lower()
+                    except ValueError:
+                        origin_host = ""
+                    cross_site = cross_site or origin_host != request.headers.get("host", "").lower()
+            if cross_site:
+                return JSONResponse(
+                    status_code=403,
+                    content={"error": {"code": 403, "message": "不允许跨站请求"}},
+                )
         token = auth.token_from_headers(request.headers)
         if token and not (s.api_key and token == s.api_key):
-            user = auth.resolve_session(s, token)
+            try:
+                user = await run_in_threadpool(auth.resolve_session, s, token)
+            except sqlite3.OperationalError as exc:
+                LOG.warning("会话查询失败：%s", exc)
+                return JSONResponse(
+                    status_code=503,
+                    content={"error": {"code": 503, "message": "数据库繁忙，请稍后重试"}},
+                    headers={"Retry-After": "1"},
+                )
             if user is not None:
                 request.state.user = user
                 request.state.token = token
                 request.state.auth_kind = "user"
+                if user.get("must_change_password") and path not in _MUST_CHANGE_ALLOWED:
+                    return JSONResponse(
+                        status_code=403,
+                        content={"error": {"code": 403, "message": "请先修改初始密码"}},
+                    )
                 return await call_next(request)
         provided = request.headers.get("x-api-key") or ""
         if not provided and token:
@@ -366,7 +431,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {
             "status": "ok",
             "version": __version__,
-            "llm_enabled": s.llm_enabled,
+            "llm_enabled": s.llm_enabled and s.news_source_mode != "demo",
             "news_source_mode": s.news_source_mode,
             "auth_enabled": bool(s.api_key or s.require_auth),
         }
@@ -459,33 +524,73 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         s: Settings = app.state.settings
         conn = _write_conn(s)
         try:
-            user = accounts.get_user_by_username(conn, payload.username.strip())
+            username = payload.username.strip()
+            ip = _client_ip(request)
+            cutoff = (datetime.now(timezone.utc) - timedelta(minutes=15)).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
+            recent_failures = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM operation_logs"
+                    " WHERE action = 'auth.login_failed' AND ip = ? AND username = ?"
+                    " AND created_at >= ?",
+                    (ip, username[:64], cutoff),
+                ).fetchone()[0]
+            )
+            recent_total = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM operation_logs"
+                    " WHERE action = 'auth.login_failed' AND ip = ? AND created_at >= ?",
+                    (ip, cutoff),
+                ).fetchone()[0]
+            )
+            if (
+                recent_failures >= LOGIN_MAX_FAILURES_PER_IP
+                or recent_total >= LOGIN_MAX_FAILURES_PER_IP_TOTAL
+            ):
+                raise HTTPException(status_code=429, detail="登录尝试过于频繁，请稍后再试")
+            user = accounts.get_user_by_username(conn, username)
             if user is None:
+                # Run the same PBKDF2 work as a known username so response time
+                # cannot be used to enumerate accounts.
+                auth.verify_password(
+                    payload.password,
+                    salt="00" * 16,
+                    expected_hash="00" * 32,
+                    iterations=auth.PBKDF2_ITERATIONS,
+                )
                 accounts.log_operation(
                     conn,
                     user_id=None,
-                    username=payload.username.strip()[:64],
+                    username=username[:64],
                     action="auth.login_failed",
                     detail="unknown username",
-                    ip=_client_ip(request),
+                    ip=ip,
                 )
                 raise HTTPException(status_code=401, detail="用户名或密码错误")
-            if user.get("status") != "active":
-                raise HTTPException(status_code=403, detail="账号已被禁用，请联系管理员")
             now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             locked_until = user.get("locked_until")
-            if locked_until and str(locked_until) > now:
-                raise HTTPException(
-                    status_code=423,
-                    detail=f"账号已锁定，请于 {locked_until} 后再试",
-                )
-            if not auth.verify_password(
+            is_locked = bool(locked_until and str(locked_until) > now)
+            password_ok = auth.verify_password(
                 payload.password,
                 salt=str(user["password_salt"]),
                 expected_hash=str(user["password_hash"]),
                 iterations=int(user["password_iterations"]),
-            ):
-                attempts, locked = accounts.record_login_failure(
+            )
+            if not password_ok:
+                if is_locked:
+                    # Still count this failed attempt for the IP/username throttle
+                    # (and avoid an unlogged PBKDF2 oracle); do not extend the lock.
+                    accounts.log_operation(
+                        conn,
+                        user_id=int(user["id"]),
+                        username=str(user["username"]),
+                        action="auth.login_failed",
+                        detail="locked account",
+                        ip=ip,
+                    )
+                    raise HTTPException(status_code=401, detail="用户名或密码错误")
+                attempts, _locked = accounts.record_login_failure(
                     conn,
                     int(user["id"]),
                     max_attempts=LOGIN_MAX_ATTEMPTS,
@@ -497,17 +602,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     username=str(user["username"]),
                     action="auth.login_failed",
                     detail=f"attempt={attempts}",
+                    ip=ip,
                 )
-                if locked:
-                    raise HTTPException(
-                        status_code=423,
-                        detail=f"连续 {LOGIN_MAX_ATTEMPTS} 次密码错误，账号已锁定 {LOGIN_LOCK_MINUTES} 分钟",
-                    )
-                remaining = max(0, LOGIN_MAX_ATTEMPTS - attempts)
-                raise HTTPException(
-                    status_code=401,
-                    detail=f"用户名或密码错误，还可尝试 {remaining} 次",
+                # Wrong passwords and locked accounts both return the same
+                # generic 401, so the response never reveals account state.
+                raise HTTPException(status_code=401, detail="用户名或密码错误")
+            if is_locked:
+                # Same generic response as wrong password/unknown user: do not
+                # expose account status or whether the password matched.
+                raise HTTPException(status_code=401, detail="用户名或密码错误")
+            if user.get("status") != "active":
+                accounts.log_operation(
+                    conn,
+                    user_id=int(user["id"]),
+                    username=str(user["username"]),
+                    action="auth.login_failed",
+                    detail="disabled account",
+                    ip=ip,
                 )
+                raise HTTPException(status_code=401, detail="用户名或密码错误")
             accounts.record_login_success(conn, int(user["id"]))
             token, expires_at = auth.issue_session(s, conn, int(user["id"]))
             accounts.log_operation(
@@ -515,6 +628,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 user_id=int(user["id"]),
                 username=str(user["username"]),
                 action="auth.login",
+                ip=ip,
             )
             return {
                 "data": {
@@ -573,12 +687,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 password_salt=salt,
                 password_iterations=iterations,
                 must_change_password=False,
+                commit=False,
             )
             token = getattr(request.state, "token", "")
             if token:
                 token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
                 accounts.revoke_user_sessions(
-                    conn, int(user["id"]), except_token_hash=token_hash
+                    conn, int(user["id"]), except_token_hash=token_hash, commit=False
                 )
             _audit(request, conn, "auth.password_change", target=str(user["id"]))
             conn.commit()
@@ -598,6 +713,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 int(user["id"]),
                 display_name=payload.display_name,
                 department=payload.department,
+                commit=False,
             )
             if updated is None:
                 raise HTTPException(status_code=404, detail="用户不存在")
@@ -901,11 +1017,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 department=payload.department,
                 role=payload.role,
                 status=payload.status,
+                commit=False,
             )
             if updated is None:
                 raise HTTPException(status_code=404, detail="用户不存在")
             if payload.status == "disabled":
-                accounts.revoke_user_sessions(conn, user_id)
+                accounts.revoke_user_sessions(conn, user_id, commit=False)
             _audit(request, conn, "admin.user_update", target=str(user_id))
             conn.commit()
         finally:
@@ -930,8 +1047,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 password_salt=salt,
                 password_iterations=iterations,
                 must_change_password=True,
+                commit=False,
             )
-            accounts.revoke_user_sessions(conn, user_id)
+            accounts.revoke_user_sessions(conn, user_id, commit=False)
             _audit(request, conn, "admin.user_reset_password", target=str(user_id))
             conn.commit()
         finally:
@@ -1326,8 +1444,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         s: Settings = app.state.settings
         conn = connect(s)
         try:
-            items = recommend.upcoming_deadlines(conn, limit=limit)
-            total = recommend.count_upcoming_deadlines(conn)
+            items, total = recommend.upcoming_deadlines_with_total(conn, limit=limit)
         finally:
             conn.close()
         return {"data": items, "meta": {"total": total, "limit": limit}}
@@ -1415,26 +1532,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"data": result, "meta": {"search_history_id": history_id}}
 
     @app.get("/v1/articles/{article_id}")
-    def article_detail(article_id: str, request: Request) -> dict:
+    def article_detail(article_id: str, request: Request):
         s: Settings = app.state.settings
+        user = getattr(request.state, "user", None)
         conn = connect(s)
         try:
             row = db.get_article(conn, article_id)
             if row is not None:
-                user = getattr(request.state, "user", None)
-                if user is not None:
-                    accounts.record_history(
-                        conn, user_id=int(user["id"]), article_id=article_id
-                    )
-                    row["is_favorite"] = accounts.is_favorite(
-                        conn, user_id=int(user["id"]), article_id=article_id
-                    )
-                else:
-                    row["is_favorite"] = False
+                row["is_favorite"] = (
+                    accounts.is_favorite(conn, user_id=int(user["id"]), article_id=article_id)
+                    if user is not None
+                    else False
+                )
         finally:
             conn.close()
         if row is None:
-            raise HTTPException(status_code=404, detail=f"未找到已分析文章: {article_id}")
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "error": {
+                        "code": "article_not_found",
+                        "message": f"未找到已分析文章: {article_id}",
+                    }
+                },
+            )
+        if user is not None:
+            _record_history_quietly(s, user_id=int(user["id"]), article_id=article_id)
         return {"data": row}
 
     @app.get("/v1/articles/{article_id}/checklist")
@@ -1472,12 +1595,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return _checklist_data(row, checklist)
 
     @app.post("/v1/articles/{article_id}/checklist")
-    def generate_article_checklist(article_id: str, payload: ChecklistGenerateRequest | None = None):
+    def generate_article_checklist(
+        article_id: str, request: Request, payload: ChecklistGenerateRequest | None = None
+    ):
         """按需生成或重新生成申报准备清单。
 
         默认复用已有清单（幂等）；只有 force=true 才重新调用生成器。生成失败或
         文章不适用时返回可解释错误，不把「没有清单」伪装成 404 空结果。
         """
+        _require_operator(request)
         s: Settings = app.state.settings
         force = bool(payload and payload.force)
         conn = _write_conn(s)

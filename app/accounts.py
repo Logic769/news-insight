@@ -150,6 +150,7 @@ def update_user(
     department: str | None = None,
     role: str | None = None,
     status: str | None = None,
+    commit: bool = True,
 ) -> dict[str, Any] | None:
     sets: list[str] = []
     args: list[Any] = []
@@ -168,7 +169,8 @@ def update_user(
     args.append(_now_iso())
     args.append(user_id)
     conn.execute(f"UPDATE users SET {', '.join(sets)} WHERE id = ?", args)
-    conn.commit()
+    if commit:
+        conn.commit()
     return get_user(conn, user_id)
 
 
@@ -180,6 +182,7 @@ def update_user_password(
     password_salt: str,
     password_iterations: int,
     must_change_password: bool = False,
+    commit: bool = True,
 ) -> None:
     conn.execute(
         """UPDATE users
@@ -195,29 +198,53 @@ def update_user_password(
             user_id,
         ),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def record_login_failure(
     conn: sqlite3.Connection, user_id: int, *, max_attempts: int, lock_minutes: int
 ) -> tuple[int, str | None]:
-    row = conn.execute(
-        "SELECT failed_attempts, locked_until FROM users WHERE id = ?", (user_id,)
-    ).fetchone()
-    if row is None:
-        return 1, None
-    attempts = int(row["failed_attempts"] or 0) + 1
-    locked_until: str | None = None
-    if attempts >= max_attempts:
-        locked_until = (
-            dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=lock_minutes)
-        ).strftime("%Y-%m-%dT%H:%M:%SZ")
-    conn.execute(
-        "UPDATE users SET failed_attempts = ?, locked_until = ?, updated_at = ? WHERE id = ?",
-        (attempts, locked_until, _now_iso(), user_id),
-    )
-    conn.commit()
-    return attempts, locked_until
+    """Increment the failure counter atomically and return (attempts, locked_until).
+
+    The old SELECT-then-UPDATE was two autocommit statements: concurrent wrong
+    passwords all read the same count and overwrote each other's increment.
+    Hold BEGIN IMMEDIATE over the read/increment so the 5-attempt lock cannot
+    be raced.  An expired lock session starts a fresh attempt budget.
+    """
+    owns_txn = not conn.in_transaction
+    if owns_txn:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute(
+            "SELECT failed_attempts, locked_until FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+        if row is None:
+            if owns_txn:
+                conn.rollback()
+            return 1, None
+        now = _now_iso()
+        previous = int(row["failed_attempts"] or 0)
+        locked_prev = row["locked_until"]
+        if locked_prev and str(locked_prev) <= now:
+            previous = 0
+        attempts = previous + 1
+        locked_until: str | None = None
+        if attempts >= max_attempts:
+            locked_until = (
+                dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=lock_minutes)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        conn.execute(
+            "UPDATE users SET failed_attempts = ?, locked_until = ?, updated_at = ? WHERE id = ?",
+            (attempts, locked_until, now, user_id),
+        )
+        if owns_txn:
+            conn.commit()
+        return attempts, locked_until
+    except BaseException:
+        if owns_txn:
+            conn.rollback()
+        raise
 
 
 def record_login_success(conn: sqlite3.Connection, user_id: int) -> None:
@@ -258,14 +285,15 @@ def revoke_session(conn: sqlite3.Connection, token_hash: str) -> None:
 
 
 def revoke_user_sessions(
-    conn: sqlite3.Connection, user_id: int, *, except_token_hash: str = ""
+    conn: sqlite3.Connection, user_id: int, *, except_token_hash: str = "", commit: bool = True
 ) -> int:
     cur = conn.execute(
         "UPDATE sessions SET revoked_at = ?"
         " WHERE user_id = ? AND revoked_at IS NULL AND token_hash <> ?",
         (_now_iso(), user_id, except_token_hash),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     return int(cur.rowcount)
 
 
@@ -505,17 +533,22 @@ def _preference_row(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def get_preferences(conn: sqlite3.Connection, user_id: int) -> dict[str, Any]:
+    """Read preferences without writing.
+
+    A GET must stay read-only: the old default-row INSERT upgraded it to a
+    write (read-only deployments -> 503) and two concurrent first GETs could
+    race on the UNIQUE user_id.  Return an in-memory default when absent;
+    PUT/save_preferences is the writer.
+    """
     row = conn.execute("SELECT * FROM user_preferences WHERE user_id = ?", (user_id,)).fetchone()
     if row is None:
-        now = _now_iso()
-        conn.execute(
-            "INSERT INTO user_preferences (user_id, industries_json, push_enabled, digest_time, updated_at)"
-            " VALUES (?, '[]', 1, '09:00', ?)",
-            (user_id, now),
-        )
-        conn.commit()
-        row = conn.execute("SELECT * FROM user_preferences WHERE user_id = ?", (user_id,)).fetchone()
-    assert row is not None
+        return {
+            "user_id": user_id,
+            "industries": [],
+            "push_enabled": True,
+            "digest_time": "09:00",
+            "updated_at": "",
+        }
     return _preference_row(row)
 
 
@@ -730,15 +763,31 @@ def admin_summary(conn: sqlite3.Connection, *, days: int = 7) -> dict[str, Any]:
         (start_utc_space,),
     ).fetchall()
     jobs = {str(row["status"]): int(row["count"]) for row in job_rows}
-    run_stats = conn.execute(
-        """SELECT
-             SUM(CASE WHEN finished_at IS NOT NULL AND errors = 0 THEN 1 ELSE 0 END) AS succeeded,
-             SUM(CASE WHEN finished_at IS NOT NULL AND errors > 0 THEN 1 ELSE 0 END) AS failed
-           FROM runs WHERE started_at >= ?""",
+    # Every analysis_job calls analyze_batch and therefore also writes a runs
+    # row carrying its run_id in analysis_jobs.result.  Counting both chains
+    # would double-count each API job (1 job -> succeeded 2).  Exclude runs
+    # that belong to a job in this window; remaining runs are CLI/sync batches.
+    job_run_ids: set[int] = set()
+    for row in conn.execute(
+        "SELECT result FROM analysis_jobs WHERE created_at >= ? AND result IS NOT NULL",
         (start_utc_space,),
-    ).fetchone()
-    run_succeeded = int(run_stats["succeeded"] or 0) if run_stats else 0
-    run_failed = int(run_stats["failed"] or 0) if run_stats else 0
+    ):
+        try:
+            parsed = json.loads(row["result"])
+            if isinstance(parsed, dict) and parsed.get("run_id") is not None:
+                job_run_ids.add(int(parsed["run_id"]))
+        except (TypeError, ValueError):
+            continue
+    run_succeeded = run_failed = 0
+    for row in conn.execute(
+        "SELECT id, finished_at, errors FROM runs WHERE started_at >= ?", (start_utc_space,)
+    ):
+        if int(row["id"]) in job_run_ids or row["finished_at"] is None:
+            continue
+        if int(row["errors"] or 0) == 0:
+            run_succeeded += 1
+        else:
+            run_failed += 1
     jobs["succeeded"] = jobs.get("succeeded", 0) + run_succeeded
     jobs["failed"] = jobs.get("failed", 0) + run_failed
     finished = jobs.get("succeeded", 0) + jobs.get("failed", 0)

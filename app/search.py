@@ -119,6 +119,9 @@ WS_CHARS = (
     "\u2028",
     "\u2029",
     "\u3000",
+    "\u1680",
+    "\u202f",
+    "\u205f",
 )
 _WS_TABLE = str.maketrans("", "", "".join(WS_CHARS))
 

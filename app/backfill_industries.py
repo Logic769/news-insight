@@ -52,7 +52,17 @@ def backfill_industries(settings: Settings, *, limit: int = 500, workers: int | 
         rows = _missing_industries(conn, limit)
         scanned = len(rows)
         if not rows:
-            return {"scanned": 0, "analyzed": 0, "skipped": 0, "errors": 0, "remaining": 0, "engines": {}}
+            remaining = conn.execute(
+                "SELECT COUNT(*) FROM analyzed_articles WHERE industry IS NULL OR industry = ''"
+            ).fetchone()[0]
+            return {
+                "scanned": 0,
+                "analyzed": 0,
+                "skipped": 0,
+                "errors": 0,
+                "remaining": int(remaining),
+                "engines": {},
+            }
         workers = workers if workers is not None else settings.analyze_concurrency
         workers = max(1, min(int(workers), 100, len(rows)))
         LOG.info("待回填行业 %d 篇，并发=%d", len(rows), workers)

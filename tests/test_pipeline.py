@@ -183,6 +183,10 @@ def test_failed_commit_records_only_committed_count(settings, monkeypatch):
 
     real_connect = db.connect
     holder = {}
+    # Create schema before installing the flaky wrapper: init_db itself now
+    # performs migration/norm-version commits that would shift the counter.
+    db.init_db(settings.db_path)
+    monkeypatch.setattr(pipeline.db, "init_db", lambda _path: None)
 
     def connect(path):
         wrapper = FlakyCommitConnection(real_connect(path), fail_on=4)

@@ -75,11 +75,14 @@ class JobManager:
     def submit(self, *, limit: int, force: bool, concurrency: int | None = None) -> dict:
         payload = {"limit": limit, "force": force, "concurrency": concurrency}
         with self._submit_lock:
-            conn = db.connect(self.settings.db_path)
-            conn.execute(f"PRAGMA busy_timeout={_SUBMIT_BUSY_TIMEOUT_MS}")
+            conn = db.connect(self.settings.db_path, busy_timeout_ms=_SUBMIT_BUSY_TIMEOUT_MS)
             try:
+                # BEGIN IMMEDIATE serialises the read-check-insert across all
+                # uvicorn workers (the in-process lock only covers one worker).
+                conn.execute("BEGIN IMMEDIATE")
                 existing = db.find_active_job(conn, payload)
                 if existing is not None:
+                    conn.rollback()
                     return existing
                 active = db.count_active_analysis_jobs(conn)
                 if active >= self.settings.max_pending_jobs:
@@ -87,8 +90,13 @@ class JobManager:
                         f"排队作业已达上限 {self.settings.max_pending_jobs}，请稍后重试"
                     )
                 job_id = uuid.uuid4().hex
-                db.create_analysis_job(conn, job_id=job_id, payload=payload)
+                db.create_analysis_job(conn, job_id=job_id, payload=payload, commit=False)
+                conn.commit()
                 job = db.get_analysis_job(conn, job_id)
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
             finally:
                 conn.close()
         self._executor.submit(self._run, job_id, limit, force, concurrency)
@@ -96,11 +104,25 @@ class JobManager:
         return job
 
     def _run(self, job_id: str, limit: int, force: bool, concurrency: int | None) -> None:
-        conn = db.connect(self.settings.db_path)
         try:
-            db.update_analysis_job(conn, job_id, status="running", started=True)
-        finally:
-            conn.close()
+            conn = db.connect(self.settings.db_path)
+            try:
+                db.update_analysis_job(conn, job_id, status="running", started=True)
+            finally:
+                conn.close()
+        except Exception as exc:  # a DB error here used to leave the job queued forever
+            LOG.exception("设置任务运行状态失败 %s", job_id)
+            try:
+                conn = db.connect(self.settings.db_path)
+                try:
+                    db.update_analysis_job(
+                        conn, job_id, status="failed", error=f"{type(exc).__name__}: {exc}", finished=True
+                    )
+                finally:
+                    conn.close()
+            except Exception:
+                LOG.exception("回写任务失败状态也失败 %s", job_id)
+            return
         try:
             # 不用阻塞等待：同步 /v1/analyze 正在跑长批时，job 若一直等锁会
             # 长时间显示 running。直接失败，语义与同步端点的 409 对齐。
@@ -116,8 +138,14 @@ class JobManager:
             LOG.exception("分析任务失败 %s", job_id)
             conn = db.connect(self.settings.db_path)
             try:
+                run_id = getattr(exc, "run_id", None)
                 db.update_analysis_job(
-                    conn, job_id, status="failed", error=f"{type(exc).__name__}: {exc}", finished=True
+                    conn,
+                    job_id,
+                    status="failed",
+                    error=f"{type(exc).__name__}: {exc}",
+                    result={"run_id": run_id} if run_id is not None else None,
+                    finished=True,
                 )
             finally:
                 conn.close()

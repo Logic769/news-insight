@@ -39,8 +39,9 @@ MIN_SOURCE_CHARS = 8
 _FACT_TOKEN_RE = re.compile(
     r"\d{4}\s*[-/年]\s*\d{1,2}(?:\s*[-/月]\s*\d{1,2}\s*日?)?"
     r"|\d{1,2}\s*月\s*\d{1,2}\s*日"
-    r"|\d+(?:\.\d+)?\s*万?元"
-    r"|\d{3,4}-\d{6,8}"
+    r"|\d+(?:\.\d+)?\s*[万亿千百]*元"
+    r"|\d{3,4}[- ]?\d{6,8}"
+    r"|1[3-9]\d{9}"
     r"|\d+(?:\.\d+)?%"
     r"|\d{1,2}:\d{2}"
 )
@@ -102,8 +103,14 @@ def _digit_signature(text: str) -> str:
 
 
 def _token_supported(token: str, evidence: str) -> bool:
-    if token in evidence:
+    # Boundary match, not a plain substring: "2026-4-2" must not be backed by
+    # "2026-4-20" and "500元" must not be backed by "1500元".
+    if re.search(rf"(?<![0-9A-Za-z]){re.escape(token)}(?![0-9A-Za-z])", evidence):
         return True
+    if "元" in token or "%" in token:
+        # Unit-bearing amounts must match exactly (ignoring whitespace); the
+        # digit signature would wrongly accept "500元" from "500万元".
+        return False
     sig = _digit_signature(token)
     if not sig:
         return False

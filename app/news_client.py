@@ -146,10 +146,10 @@ class NewsClient:
             raise UpstreamError(f"新闻 API 返回非 JSON: {exc}") from exc
 
     def _live_detail(self, article_id: str) -> dict[str, Any]:
-        url = f"{self.settings.news_base_url}/v1/articles/{article_id}"
+        url = f"{self.settings.news_base_url}/v1/articles/{quote(str(article_id), safe='')}"
         try:
             resp = self._client().get(url, headers=self._headers())
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise UpstreamError(f"获取文章详情失败 {article_id}: {exc}") from exc
         if resp.status_code >= 400:
             raise UpstreamError(
@@ -228,6 +228,8 @@ class NewsClient:
     def _admin_call(
         self, method: str, path: str, payload: dict[str, Any] | None = None
     ) -> Any:
+        if self.settings.news_source_mode == "demo":
+            raise UpstreamError("NEWS_SOURCE_MODE=demo 不访问网络", fallbackable=False)
         url = f"{self.settings.news_base_url}{path}"
         try:
             resp = self._client().request(

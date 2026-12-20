@@ -13,3 +13,5 @@ __pycache__/
 backups/
 # docker compose 的本地数据卷（DATA_DIR=./data_live），含运行库与文件锁
 data_live/
+# 本地工具状态（如 gh device-id），不属于仓库
+.local/

@@ -18,6 +18,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from app import html_sanitize
 from app import search as search_mod
 from app.tagging import TagDef
 
@@ -33,6 +34,11 @@ _NORM_FUNC = "py_norm"
 
 # 检索候选集上限：泛词会把整库都捞进来，用它兜住最坏情况下 Python 侧的内存占用。
 _CANDIDATE_LIMIT = 2000
+
+# search.WS_CHARS 的内容变了会改变 _norm 的结果；已持久化的 title_norm /
+# body_norm 是旧算法的副本。用 PRAGMA user_version 记版本，升级时一次性清空
+# 让 _backfill_norms 重算，否则新增空白字符对存量行不生效、检索会漏。
+_NORM_VERSION = 2
 
 
 SCHEMA_SQL = """
@@ -353,13 +359,14 @@ def is_readonly_error(exc: sqlite3.OperationalError) -> bool:
     return "readonly" in message or "read-only" in message
 
 
-def connect(db_path: Path) -> sqlite3.Connection:
+def connect(db_path: Path, *, busy_timeout_ms: int = 30000) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
-    # 先设 busy_timeout，再只在非 WAL 时切模式：每次连接都执行 journal_mode=WAL
-    # 在并发读写下会多拿一次写锁，且对已是 WAL 的库没有收益。
-    conn.execute("PRAGMA busy_timeout=30000")
+    # Set the caller's timeout BEFORE the WAL switch: PRAGMA journal_mode=WAL is
+    # a write and used to wait the hard-coded 30s before _write_conn's 3s /
+    # _record_search_quietly's 200ms caps could take effect.
+    conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
     # Windows Docker 的 bind mount 上 SQLite 每次新连接都要走 9p/virtiofs 读取；
     # mmap 把文件映射进进程地址空间，检索型查询（正文归一列）实测快 4 倍以上。
     # 容量按库文件上限设置，超出部分 SQLite 会自动退回普通读。
@@ -397,6 +404,7 @@ def init_db(db_path: Path) -> None:
             # 8 个 uvicorn worker 会同时首次启动：必须先拿 SQLite 写锁，再读列名并
             # ALTER，否则多个进程同时读到旧 schema，后到的进程会 duplicate column。
             _migrate_columns(conn)
+            _ensure_norm_version(conn)
             # 回填按块独立加写锁：大库首次启动时不能把全表扫描塞进 ALTER 的写锁，
             # 否则其他 worker 会在 busy_timeout 内等不到锁。
             _backfill_norms(conn)
@@ -486,6 +494,35 @@ def _migrate_columns(conn: sqlite3.Connection) -> None:
         raise
 
 
+def _ensure_norm_version(conn: sqlite3.Connection) -> None:
+    """Invalidate persisted norm columns when the normalization algorithm changes."""
+    try:
+        current = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    except (sqlite3.Error, TypeError, ValueError):
+        return
+    if current >= _NORM_VERSION:
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        while True:
+            cur = conn.execute(
+                """UPDATE analyzed_articles SET title_norm = NULL, body_norm = NULL
+                   WHERE rowid IN (
+                       SELECT rowid FROM analyzed_articles
+                       WHERE title_norm IS NOT NULL OR body_norm IS NOT NULL LIMIT 500
+                   )"""
+            )
+            conn.commit()
+            if cur.rowcount == 0:
+                break
+        conn.execute(f"PRAGMA user_version = {_NORM_VERSION}")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    LOG.info("检索归一版本升级到 %d：已清空旧 title_norm/body_norm 待回填", _NORM_VERSION)
+
+
 def _backfill_norms(conn: sqlite3.Connection) -> None:
     """一次性补齐历史行的检索归一列；之后每次启动只做一次廉价探测。"""
     # 不要先 fetchall：回填完成后探测也要扫 60MB 正文列，8 worker 冷启动会叠加。
@@ -568,6 +605,7 @@ def save_analysis(
     不能让同一批里已经写好的文章被调用方的下一次 commit 连带回滚。
     commit=False 供批量事务使用，由调用方统一提交。
     """
+    body_html = html_sanitize.sanitize_body_html(body_html)
     now = _now()
     # SAVEPOINT 在无外层事务时是“最外层”，RELEASE 会立即提交；
     # commit=False 的批量场景必须先显式开事务，否则批量提交退化为逐篇提交。
@@ -738,12 +776,15 @@ def record_run_finish(
 
 
 # ------------------------------------------------------------------ jobs
-def create_analysis_job(conn: sqlite3.Connection, *, job_id: str, payload: dict[str, Any]) -> None:
+def create_analysis_job(
+    conn: sqlite3.Connection, *, job_id: str, payload: dict[str, Any], commit: bool = True
+) -> None:
     conn.execute(
         "INSERT INTO analysis_jobs (id, status, payload, created_at) VALUES (?,?,?,?)",
         (job_id, "queued", json.dumps(payload, ensure_ascii=False, sort_keys=True), _now()),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def update_analysis_job(
@@ -952,7 +993,7 @@ def _source_clause(sources: Sequence[str] | None) -> tuple[list[str], list[Any]]
 # 最后（DESC 时 NULL 居末）；生产库当前 0 行两列皆空，先不为它单独建兜底索引。
 _LIST_ORDERS = {
     "published_desc": f"{_TIME_EXPR} DESC, a.article_id DESC",
-    "published_asc": f"{_TIME_EXPR} ASC, a.article_id ASC",
+    "published_asc": f"({_TIME_EXPR} IS NULL), {_TIME_EXPR} ASC, a.article_id ASC",
     "confidence_desc": "(a.category_confidence IS NULL), a.category_confidence DESC, a.article_id DESC",
     "confidence_asc": "(a.category_confidence IS NULL), a.category_confidence ASC, a.article_id ASC",
     # 文章级语义相关性：与 recommend 的用户画像 relevance_* 是两套不同分数，
@@ -1167,6 +1208,9 @@ def get_article(conn: sqlite3.Connection, article_id: str) -> dict[str, Any] | N
     # 归一化列是检索内部字段，不属于对外契约。
     item.pop("title_norm", None)
     item.pop("body_norm", None)
+    # Defense in depth for rows written before the sanitizer existed; the
+    # stored value is already sanitized by save_analysis/set_body_html.
+    item["body_html"] = html_sanitize.sanitize_body_html(item.get("body_html"))
     item["tags"] = [
         {"tag": r["tag"], "confidence": r["confidence"], "evidence": r["evidence"], "engine": r["engine"]}
         for r in conn.execute(
@@ -1954,6 +1998,7 @@ def set_body_html(
     conn: sqlite3.Connection, *, article_id: str, body_html: str, commit: bool = True
 ) -> bool:
     """Write only the body_html column, with the same no-overwrite guard as set_body."""
+    body_html = html_sanitize.sanitize_body_html(body_html) or ""
     cur = conn.execute(
         "UPDATE analyzed_articles SET body_html = ?"
         " WHERE article_id = ? AND (body_html IS NULL OR body_html = '')",
@@ -2074,7 +2119,11 @@ def search_grouped(
     # 拿到的 items[] 顺序就是最终展示顺序，抖动等于用户看到列表顺序会变。
     if sort == "relevance":
         scored.sort(
-            key=lambda pair: (pair[0], pair[1].get("published_at") or "", pair[1]["article_id"]),
+            key=lambda pair: (
+                pair[0],
+                pair[1].get("published_at_utc") or pair[1].get("published_at") or "",
+                pair[1]["article_id"],
+            ),
             reverse=True,
         )
     elif sort in ("published_desc", "published_asc"):
@@ -2096,6 +2145,7 @@ def search_grouped(
         else:
             scored.sort(
                 key=lambda pair: (
+                    (pair[1].get("published_at_utc") or pair[1].get("published_at") or "") == "",
                     pair[1].get("published_at_utc") or pair[1].get("published_at") or "",
                     -pair[0],
                     pair[1]["article_id"],

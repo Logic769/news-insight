@@ -17,6 +17,7 @@ Two guardrails matter more than prompt quality here:
 
 from __future__ import annotations
 
+import calendar
 import datetime as dt
 import json
 import logging
@@ -98,7 +99,12 @@ def load_schemas(schema_dir: Path) -> list[ExtractSchema]:
 
 # --------------------------------------------------------------------- dates
 def _parse_base(published_at_utc: str | None, published_at: str | None) -> dt.date | None:
-    for raw in (published_at_utc, published_at):
+    # Relative deadlines follow the publication day shown on the notice, which is
+    # the source's local wall-clock date.  published_at_utc can be the previous
+    # UTC day for early-morning China posts (e.g. 00:30 CST == 16:30 UTC).  Using
+    # the UTC date there shifts "自发布之日起 N 日内" by a day, so prefer the
+    # wall clock first and only fall back to UTC when it is missing.
+    for raw in (published_at, published_at_utc):
         if not raw:
             continue
         for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d", "%Y/%m/%d"):
@@ -176,19 +182,46 @@ def normalize_deadline(
     if not text:
         return None
 
+    # relative: the number must directly follow the relative phrase.  Searching
+    # N日/N天 anywhere in the text (the old behaviour) turns an unrelated
+    # "5日内审核" into the deadline whenever "之日起" appears earlier.
+    relative = re.search(
+        r"(?:自[^，。；\n]{0,8}?之日(?:起|后)?|即日起)\s*[：:，,]?\s*"
+        r"(\d{1,3}|[一二三四五六七八九十]{1,2})\s*(?:个)?\s*(?:自然)?(?:日|天|工作日)",
+        text,
+    )
+    if relative and base is not None:
+        # Only an explicit full date *after* the relative phrase should take
+        # priority (e.g. "自发布之日起30日内，截止时间为2026年4月20日").
+        # A publication date before the phrase must not mask the relative rule.
+        if not re.search(r"\d{4}\s*[-/年]", text[relative.end() :]):
+            days = _cn_to_int(relative.group(1))
+            if days:
+                return (base + dt.timedelta(days=days)).isoformat()
+
+    # 「自 2026年1月1日 起 30 日内」把相对天数锚定到原文给出的日期。
+    anchored = re.search(
+        r"自\s*(\d{4})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})\s*日?\s*起\s*[：:，,]?\s*"
+        r"(\d{1,3}|[一二三四五六七八九十]{1,2})\s*(?:个)?\s*(?:自然)?(?:日|天|工作日)",
+        text,
+    )
+    if anchored:
+        anchor: dt.date | None = None
+        try:
+            anchor = dt.date(int(anchored.group(1)), int(anchored.group(2)), int(anchored.group(3)))
+        except ValueError:
+            anchor = None
+        if anchor is not None:
+            days = _cn_to_int(anchored.group(4))
+            if days:
+                return (anchor + dt.timedelta(days=days)).isoformat()
+
     m = re.search(r"(\d{4})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})\s*日?", text)
     if m:
         try:
             return dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
         except ValueError:
             return None
-
-    # relative: 自发布之日起 N 日内 / N 个工作日 / N 天
-    m = re.search(r"(\d{1,3}|[一二三四五六七八九十]{1,2})\s*(?:个)?\s*(?:自然)?(?:日|天|工作日)", text)
-    if m and base is not None and re.search(r"之日起|发布之日|公告之日|通知之日|即日起", text):
-        days = _cn_to_int(m.group(1))
-        if days:
-            return (base + dt.timedelta(days=days)).isoformat()
 
     m = re.search(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日", text)
     if m and base is not None:
@@ -205,14 +238,30 @@ def normalize_deadline(
                 return None
         return candidate.isoformat()
 
-    if "本月底" in text or "当月月底" in text:
-        if base is None:
-            return None
-        nxt = (base.replace(day=28) + dt.timedelta(days=4)).replace(day=1)
-        return (nxt - dt.timedelta(days=1)).isoformat()
-    if "月底" in text and base is not None:
-        nxt = (base.replace(day=28) + dt.timedelta(days=4)).replace(day=1)
-        return (nxt - dt.timedelta(days=1)).isoformat()
+    if base is not None:
+        # 明确写了月份的「9月底」「12月底」不能被当成发布月月底；
+        # 「2027年12月底」这种带年份的也优先用原文年份。
+        month_end_match = re.search(r"(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月\s*底", text)
+        if month_end_match:
+            month = int(month_end_match.group(2))
+            year = int(month_end_match.group(1)) if month_end_match.group(1) else base.year
+            try:
+                candidate = dt.date(year, month, calendar.monthrange(year, month)[1])
+                if month_end_match.group(1) is None and candidate < base - dt.timedelta(days=180):
+                    candidate = dt.date(base.year + 1, month, calendar.monthrange(base.year + 1, month)[1])
+            except ValueError:
+                return None
+            return candidate.isoformat()
+        if "本月底" in text or "当月月底" in text:
+            return dt.date(base.year, base.month, calendar.monthrange(base.year, base.month)[1]).isoformat()
+        if "下月底" in text:
+            year, month = (base.year + 1, 1) if base.month == 12 else (base.year, base.month + 1)
+            return dt.date(year, month, calendar.monthrange(year, month)[1]).isoformat()
+        if "上月底" in text:
+            year, month = (base.year - 1, 12) if base.month == 1 else (base.year, base.month - 1)
+            return dt.date(year, month, calendar.monthrange(year, month)[1]).isoformat()
+        if "月底" in text:
+            return dt.date(base.year, base.month, calendar.monthrange(base.year, base.month)[1]).isoformat()
 
     return None
 
@@ -312,7 +361,14 @@ def extract_with_llm(
                     date_mismatch = True
             else:
                 iso_value = re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(value))
-                if (
+                mentions = _date_mentions(raw_text)
+                if len(mentions) > 1:
+                    # _pick_range declined to choose between several dates; going
+                    # on to normalize_deadline(raw_text) would take the first one
+                    # (usually a range start or an unrelated review date) and
+                    # overwrite a correct model value.  Do not guess.
+                    derived = None
+                elif (
                     allow_past
                     and iso_value
                     and not re.search(r"\d{4}\s*[-/年]", raw_text)
@@ -326,9 +382,18 @@ def extract_with_llm(
                     derived = str(value)
                 else:
                     # 以原文为准重算：模型自算的 ISO 日期如果与原文对不上，降级可信度
-                    derived = normalize_deadline(
-                        raw_text, base, allow_past=allow_past
-                    ) or normalize_deadline(f"{value} {raw_text}", base, allow_past=allow_past)
+                    derived = normalize_deadline(raw_text, base, allow_past=allow_past)
+                    if (
+                        derived is None
+                        and iso_value
+                        and _plausible_model_date(str(value), base)
+                    ):
+                        # Never append the model's own ISO value to raw_text to
+                        # manufacture "textual support": that path made a
+                        # fabricated date pass _locate and stay verified=True.
+                        derived = str(value)
+                        conf = min(conf, 0.4)
+                        date_mismatch = True
             if derived is None:
                 LOG.warning("日期字段 %s 无法归一化: %r", name, value)
                 continue
@@ -360,6 +425,11 @@ _DATE_PART = (
     r"\d{4}\s*[-/年]\s*\d{1,2}\s*[-/月]\s*\d{1,2}\s*日?"
     r"|\d{1,2}\s*月\s*\d{1,2}\s*日"
 )
+
+
+def _date_mentions(text: str) -> list[str]:
+    """All date-shaped mentions in text (full dates and bare month-day forms)."""
+    return [m.group(0) for m in re.finditer(_DATE_PART, text or "")]
 # 区间右端可能只写「日」：中文公告里「11月25日至30日」「9月12日至17日」很常见。
 _DAY_ONLY = r"\d{1,2}\s*日"
 _RANGE_SEP = r"[至到—–~～\-－→]"
@@ -379,7 +449,7 @@ _DEADLINE_RANGE_RE = re.compile(
     _DEADLINE_PREFIX
     # 不跨逗号：否则「截止后不再受理，评审时间3月1日至3月5日」会把评审区间
     # 当成截止区间。真实写法「截止时间：4月20日」没有逗号，不受影响。
-    + r"[^。；，\n]{0,20}?"
+    + r"[^。；，,;\n]{0,20}?"
     + rf"({_DATE_PART})(?:\s*{_TIME_PART})?"
     + rf"\s*{_RANGE_SEP}\s*({_DATE_PART}|{_DAY_ONLY})(?:\s*{_TIME_PART})?"
 )
@@ -392,7 +462,7 @@ _DEADLINE_HINT_RE = re.compile(_DEADLINE_PREFIX)
 # 就把那个无关区间的右端当成截止日（上一轮 B1 回归）。
 _DEADLINE_SINGLE_RE = re.compile(
     _DEADLINE_PREFIX
-    + r"[^。；，\n]{0,30}?("
+    + r"[^。；，,;\n]{0,30}?("
     + _DATE_PART
     # 日期后紧跟「HH:MM 至/到」时是区间起点，不能被单日期分支回溯吞掉。
     + rf")(?!\s*{_TIME_PART}\s*{_RANGE_SEP})(?:\s*{_TIME_PART})?(?![0-9年月日])(?!\s*"
@@ -405,7 +475,7 @@ _DEADLINE_SINGLE_RE = re.compile(
 _APPLICATION_RANGE_RE = re.compile(
     r"(?:网上填报|网络填报|申报|填报|报送|受理|提交)(?:时间|日期|期限)?"
     # 同样不跨逗号：避免把「不再受理，评审时间...」里的「受理」当成申报前缀。
-    + r"[^。；，\n]{0,20}?"
+    + r"[^。；，,;\n]{0,20}?"
     + rf"({_DATE_PART})(?:\s*{_TIME_PART})?\s*{_RANGE_SEP}\s*"
     + rf"({_DATE_PART}|{_DAY_ONLY})(?:\s*{_TIME_PART})?"
 )
@@ -460,9 +530,18 @@ def _resolve_range_end(
     if sm:
         year, month = int(sm.group(1)), int(sm.group(2))
         try:
-            return dt.date(year, month, day).isoformat()
+            candidate = dt.date(year, month, day)
+            if start_match:
+                start_date = dt.date(
+                    int(start_match.group(1)),
+                    int(start_match.group(2)),
+                    int(start_match.group(3)),
+                )
+                if candidate < start_date:
+                    return None
         except ValueError:
             return None
+        return candidate.isoformat()
     sm = re.search(r"(\d{1,2})\s*月\s*\d{1,2}\s*日", start_raw or "")
     if sm is None or base is None:
         return None
@@ -513,15 +592,19 @@ def _pick_range(raw_text: str) -> tuple[str, str] | None:
 _RULE_PATTERNS: tuple[tuple[str, str], ...] = (
     (
         "relative",
-        r"自(?:发布|公告|通知|印发)之日起\s*([0-9]{1,3}|[一二三四五六七八九十]{1,2})"
-        r"\s*(?:个)?\s*(?:自然)?(?:日|天|工作日)内",
+        r"(?:自[^，。；\n]{0,8}?之日(?:起|后)?|即日起)\s*[：:，,]?\s*"
+        r"([0-9]{1,3}|[一二三四五六七八九十]{1,2})\s*(?:个)?\s*(?:自然)?(?:日|天|工作日)",
     ),
     (
         "absolute",
-        _DEADLINE_PREFIX + r"[^。；\n]{0,30}?(\d{4}\s*[-/年]\s*\d{1,2}\s*[-/月]\s*\d{1,2}\s*日?)",
+        _DEADLINE_PREFIX + r"[^。；，,;\n]{0,30}?(\d{4}\s*[-/年]\s*\d{1,2}\s*[-/月]\s*\d{1,2}\s*日?)",
     ),
-    ("month_day", _DEADLINE_PREFIX + r"[^。；\n]{0,30}?(\d{1,2}\s*月\s*\d{1,2}\s*日)"),
-    ("month_end", _DEADLINE_PREFIX + r"[^。；\n]{0,30}?(本月底|当月月底)"),
+    ("month_day", _DEADLINE_PREFIX + r"[^。；，,;\n]{0,30}?(\d{1,2}\s*月\s*\d{1,2}\s*日)"),
+    (
+        "month_end",
+        _DEADLINE_PREFIX
+        + r"[^。；，,;\n]{0,30}?(本月底|当月月底|下月底|上月底|\d{1,2}\s*月\s*底)",
+    ),
 )
 
 
@@ -631,4 +714,8 @@ def extract_article(
             )
         except LLMError as exc:
             LOG.warning("抽取失败 schema=%s: %s", schema.schema_id, exc)
+            # Degrade to the deterministic rules just like tagging/category/
+            # relevance/checklist do; swallowing the error and returning empty
+            # would persist a fact-less article and analyzed_ids would never retry.
+            results.append(extract_with_rules(schema, body, base))
     return results

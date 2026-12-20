@@ -47,9 +47,17 @@ def checklist_input_from_detail(detail: dict[str, Any] | None) -> ChecklistInput
     """
     if not detail:
         return None
-    tags = {item.get("tag") for item in detail.get("tags") or [] if isinstance(item, dict)}
-    if PROJECT_SCHEMA not in tags:
-        return None
+    category = str(detail.get("category") or "")
+    if category:
+        # Category is authoritative since extraction is category-routed.  The
+        # shared project_application TAG is also whitelisted for talent /
+        # enterprise categories, and a project-category article may lack it.
+        if category != PROJECT_SCHEMA:
+            return None
+    else:
+        tags = {item.get("tag") for item in detail.get("tags") or [] if isinstance(item, dict)}
+        if PROJECT_SCHEMA not in tags:  # legacy single-stage rows only
+            return None
     body = str(detail.get("body") or "")
     block = (detail.get("extractions") or {}).get(PROJECT_SCHEMA) or {}
     if not block or not body.strip():

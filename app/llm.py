@@ -91,7 +91,10 @@ class LLMClient:
 
     @property
     def available(self) -> bool:
-        return self.settings.llm_enabled
+        # NEWS_SOURCE_MODE=demo promises "never touch the network" (README/
+        # settings docs).  Without this guard a configured LLM_API_KEY would
+        # still call the LLM API during a demo batch.
+        return self.settings.llm_enabled and self.settings.news_source_mode != "demo"
 
     def close(self) -> None:
         self._client.close()
