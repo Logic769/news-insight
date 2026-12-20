@@ -481,6 +481,52 @@ def test_extension_delay_synonym_and_cross_segment_source_year():
     assert normalize_deadline("原定截止时间为2026年12月20日，现延长至1月底", base) == "2027-01-31"
 
 
+def test_extension_comma_new_topic_does_not_inherit_deadline_context():
+    from app.extraction import _extension_match
+
+    body = "申报截止时间为2026年12月20日，补贴发放时间延期至2027年1月8日"
+    assert _extension_match(body) is None
+    assert normalize_deadline(body, dt.date(2026, 12, 18)) == "2026-12-20"
+    # 同分句自带「截止」语义时仍采信（「合同签订截止时间延长至 B」）
+    assert (
+        normalize_deadline("合同签订截止时间延长至2027年1月8日", dt.date(2026, 12, 18))
+        == "2027-01-08"
+    )
+
+
+def test_extension_explicit_month_end_and_illegal_month():
+    base = dt.date(2026, 12, 18)
+    # 带显式年份的月底不依赖 base
+    assert normalize_deadline("2027年1月底", None) == "2027-01-31"
+    assert normalize_deadline("截止时间由2026年12月20日延长至2027年1月底", None) == "2027-01-31"
+    result = extract_with_rules(
+        _schema(), "截止时间由2026年12月20日延长至2027年1月底。", None
+    )
+    assert {f.name: f.value for f in result.fields}["deadline"] == "2027-01-31"
+    # 非法月份只拒绝该字段，不抛异常，也不回落到原截止日 A
+    bad = "截止时间由2026年12月20日延长至13月底。"
+    assert normalize_deadline(bad, base) is None
+    result = extract_with_rules(_schema(), bad, base)
+    assert "deadline" not in {f.name for f in result.fields}
+
+
+def test_extension_regex_no_catastrophic_backtracking():
+    import time
+
+    from app.extraction import _EXTENSION_RE, _extension_match
+
+    for text in (
+        "正文" + " " * 5000 + "正文",
+        "截止时间延长" + " " * 5000 + "无日期",
+        "由" * 2000 + " " * 2000,
+        "延长 " * 3000,
+    ):
+        start = time.perf_counter()
+        _EXTENSION_RE.search(text)
+        _extension_match(text)
+        assert time.perf_counter() - start < 0.5, f"backtracking on {text[:12]!r}"
+
+
 def test_extension_variants_colon_paren_and_month_end():
     base = dt.date(2026, 12, 18)
     assert normalize_deadline("截止时间延长至：2027年1月8日", base) == "2027-01-08"

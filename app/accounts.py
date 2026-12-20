@@ -758,36 +758,37 @@ def admin_summary(conn: sqlite3.Connection, *, days: int = 7) -> dict[str, Any]:
     # （finished_at 为空）不计入成功率分母，避免刚启动就被算成失败。
     # days 是「最近 N 天」；作业/运行统计必须与 daily 同一窗口，否则看板
     # 一边显示近 7 天文章、一边把全部历史任务算进成功率。
+    # 一次读取 status 与 result 再分桶：分两条查询时，两次查询之间有任务完成
+    # 会让 partial_failed 把尚未计入 succeeded 的任务也扣掉，误减其他任务的成功数。
     job_rows = conn.execute(
-        "SELECT status, COUNT(*) AS count FROM analysis_jobs WHERE created_at >= ? GROUP BY status",
+        "SELECT status, result FROM analysis_jobs WHERE created_at >= ?",
         (start_utc_space,),
     ).fetchall()
-    jobs = {str(row["status"]): int(row["count"]) for row in job_rows}
+    jobs: dict[str, int] = {}
     # Every analysis_job calls analyze_batch and therefore also writes a runs
     # row carrying its run_id in analysis_jobs.result.  Counting both chains
     # would double-count each API job (1 job -> succeeded 2).  Exclude runs
     # that belong to a job in this window; remaining runs are CLI/sync batches.
     job_run_ids: set[int] = set()
-    partial_failed = 0
-    for row in conn.execute(
-        "SELECT status, result FROM analysis_jobs WHERE created_at >= ? AND result IS NOT NULL",
-        (start_utc_space,),
-    ):
-        try:
-            parsed = json.loads(row["result"])
-            if isinstance(parsed, dict):
-                if parsed.get("run_id") is not None:
-                    job_run_ids.add(int(parsed["run_id"]))
-                if row["status"] == "succeeded" and int(parsed.get("errors") or 0) > 0:
-                    partial_failed += 1
-        except (TypeError, ValueError):
-            continue
-    if partial_failed:
-        # A job with per-article errors keeps status=succeeded but its run had
-        # errors>0; count it as failed after excluding the run to preserve the
-        # partial-failure signal the dashboard had before de-duplication.
-        jobs["succeeded"] = max(0, jobs.get("succeeded", 0) - partial_failed)
-        jobs["failed"] = jobs.get("failed", 0) + partial_failed
+    for row in job_rows:
+        status = str(row["status"])
+        result = row["result"]
+        parsed: Any = None
+        if result is not None:
+            try:
+                parsed = json.loads(result)
+            except (TypeError, ValueError):
+                parsed = None
+        if isinstance(parsed, dict):
+            if parsed.get("run_id") is not None:
+                job_run_ids.add(int(parsed["run_id"]))
+            if status == "succeeded" and int(parsed.get("errors") or 0) > 0:
+                # A job with per-article errors keeps status=succeeded but its
+                # run had errors>0; count it as failed after excluding the run
+                # to preserve the partial-failure signal the dashboard had
+                # before de-duplication.
+                status = "failed"
+        jobs[status] = jobs.get(status, 0) + 1
     run_succeeded = run_failed = 0
     for row in conn.execute(
         "SELECT id, finished_at, errors FROM runs WHERE started_at >= ?", (start_utc_space,)

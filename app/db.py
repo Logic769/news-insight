@@ -763,6 +763,22 @@ def analyzed_ids(conn: sqlite3.Connection) -> set[str]:
     }
 
 
+def analyzed_categories(conn: sqlite3.Connection) -> dict[str, str]:
+    """已入库文章的非空大类 {article_id: category}。
+
+    categories.json 缺失时（降级重跑）流水线没有本次分类，但写入端会保留
+    历史 category；抽取路由需要沿用同一类别，否则会按标签路由写入与保留
+    类别不一致的抽取结果。
+    """
+    return {
+        str(row[0]): str(row[1])
+        for row in conn.execute(
+            "SELECT article_id, category FROM analyzed_articles"
+            " WHERE category IS NOT NULL AND category <> ''"
+        ).fetchall()
+    }
+
+
 def record_run_start(conn: sqlite3.Connection, mode: str) -> int:
     cur = conn.execute("INSERT INTO runs (started_at, mode) VALUES (?,?)", (_now(), mode))
     conn.commit()

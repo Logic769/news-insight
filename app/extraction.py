@@ -196,8 +196,9 @@ def normalize_deadline(
         resolved = _resolve_range_end(
             extension.source, extension.target, base, allow_past=allow_past
         )
-        if resolved is not None:
-            return resolved
+        # 已识别为延期表述但目标日期解析失败（如「13月底」）：拒绝而不是回落到
+        # 后面的「第一个日期」分支，否则又会把原截止日 A 当成新截止日。
+        return resolved
 
     # relative: the number must directly follow the relative phrase.  Searching
     # N日/N天 anywhere in the text (the old behaviour) turns an unrelated
@@ -255,17 +256,23 @@ def normalize_deadline(
                 return None
         return candidate.isoformat()
 
-    if base is not None:
-        # 明确写了月份的「9月底」「12月底」不能被当成发布月月底；
-        # 「2027年12月底」这种带年份的也优先用原文年份。
-        month_end_match = re.search(r"(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月\s*底", text)
-        if month_end_match:
-            month = int(month_end_match.group(2))
-            year = int(month_end_match.group(1)) if month_end_match.group(1) else base.year
+    # 明确写了月份的「9月底」「12月底」不能被当成发布月月底；
+    # 「2027年12月底」这种带年份的也优先用原文年份，且不依赖 base（两者都缺时
+    # 仍能解析成确定的日期）。
+    month_end_match = re.search(r"(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月\s*底", text)
+    if month_end_match is not None:
+        month = int(month_end_match.group(2))
+        explicit_year = month_end_match.group(1)
+        if explicit_year is not None:
+            year: int | None = int(explicit_year)
+        else:
+            year = base.year if base is not None else None
+        if year is not None:
             try:
                 candidate = dt.date(year, month, calendar.monthrange(year, month)[1])
                 if (
-                    month_end_match.group(1) is None
+                    base is not None
+                    and explicit_year is None
                     and not allow_past
                     and candidate < base - dt.timedelta(days=180)
                 ):
@@ -273,6 +280,7 @@ def normalize_deadline(
             except ValueError:
                 return None
             return candidate.isoformat()
+    if base is not None:
         if "本月底" in text or "当月月底" in text:
             return dt.date(base.year, base.month, calendar.monthrange(base.year, base.month)[1]).isoformat()
         if "下月底" in text:
@@ -510,28 +518,41 @@ _APPLICATION_RANGE_RE = re.compile(
 _EXTENSION_VERB = (
     r"(?:"
     r"(?<![拖迟])(?:延长|延期|延迟|推迟|顺延|延后|延至|延到)"
-    r"(?:\s*[^。；，,;\n\d]{0,12}?\s*(?:至|到|为))?"
+    # 「至/到/为」前要么没有填充词、要么是「非空白开头的填充词」：两种写法拆成
+    # 两个分支，避免 \s* 与填充词之间的切分歧义在长空白串上退化成 O(n²)。
+    r"(?:(?:\s*(?:至|到|为))|(?:\s*[^\s。；，,;\n\d][^\s。；，,;\n\d]{0,11}\s*(?:至|到|为)))?"
     r"|(?:调整|变更)\s*(?:至|到|为)"
     r"|(?<![整修更])改(?:为|至|到)"
     r")"
 )
 _MONTH_END_PART = r"(?:\d{4}\s*年\s*)?\d{1,2}\s*月\s*底"
+# 可选的 HH:MM 片段：带括号或裸写，均以非空白字符开头，避免与相邻 \s* 重叠回溯。
+_TIME_OPT = rf"(?:[（(]\s*{_TIME_PART}\s*[）)]|{_TIME_PART})"
 _EXTENSION_RE = re.compile(
-    r"(?:由|从|自)?\s*"
-    + rf"(?P<source>{_DATE_PART})?"
-    + rf"(?:\s*[（(]?\s*{_TIME_PART}\s*[）)]?)?\s*"
+    # 匹配只可能从「由/从/自」、日期或动词字符开始，不可能从空白开始；先排除空白
+    # 起点，避免 .search 在每个空白位置都尝试吃掉整段空白再回溯（长空白正文下
+    # 复杂度从 O(n²) 降到 O(n)）。
+    r"(?!\s)(?:(?:由|从|自)\s*)?"
+    # 空白收进「原日期」可选组内部：原日期缺省时前缀的 \s* 与这里的 \s* 不会
+    # 争抢同一段空白（「由」后跟长空白时曾退化成 O(n²)）。
+    + rf"(?:(?P<source>{_DATE_PART})\s*)?"
+    + rf"(?:{_TIME_OPT}\s*)?"
     + _EXTENSION_VERB
-    # 允许「延长至：B」「延长至（B）」这类写法
-    + r"\s*[：:]?\s*[（(]?\s*"
+    # 允许「延长至：B」「延长至（B）」这类写法。空白与分隔符收进单个字符类一次
+    # 匹配，不串联多个 \s* 与可选标点：后者在长空白串上会组合爆炸（复审实测
+    # 80 个空格即明显变慢），正文里任意一段长空白都可能拖住规则抽取。
+    + r"[\s：:（(]*"
     + rf"(?P<target>{_DATE_PART}|{_MONTH_END_PART})"
-    + rf"(?:\s*[（(]?\s*{_TIME_PART}\s*[）)]?)?"
+    + rf"(?:\s*{_TIME_OPT})?"
 )
 
 
-# 与「截止」无关的活动/环节：延长这类时间时不能当成截止日。
+# 与「截止」无关的活动/环节：延长这类时间时不能当成截止日。发放/拨付/到账等
+# 也是另起话题的环节（「申报截止时间为 A，补贴发放时间延期至 B」里的 B 不是截止日）。
 _OTHER_ACTIVITY_RE = re.compile(
     r"评审|培训|公示|答辩|笔试|面试|审查|审核|验收|评估|开放|展示|投票|举办|召开|考试"
     r"|会议|活动|论坛|座谈|研讨|路演|演出"
+    r"|发放|拨付|兑付|到账|生效|施行|实施|签订|开工|竣工|交付"
 )
 # 延期语境下的「截止」提示词：刻意不含「截至」——「截至 A，会议推迟至 B」里的
 # 「截至」只是「到 A 为止」的统计口径，不是截止日期语义。
@@ -657,7 +678,11 @@ def _resolve_range_end(
         except ValueError:
             return None
         for year in (start_date.year, start_date.year + 1):
-            candidate = dt.date(year, month, calendar.monthrange(year, month)[1])
+            try:
+                candidate = dt.date(year, month, calendar.monthrange(year, month)[1])
+            except ValueError:
+                # 非法月份（如「13月底」）逐个年份拒绝，不能抛出中断整篇抽取。
+                continue
             if candidate >= start_date:
                 return candidate.isoformat()
         return None

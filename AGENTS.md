@@ -218,7 +218,7 @@ GET /v1/articles、/v1/articles/{id}、/v1/articles/{id}/checklist、/v1/extract
 | GET | `/v1/todos?limit=5` | 首页近期截止：从项目申报抽取结果的 `deadline` 取未过期项，按剩余天数升序；`meta.total` 是全部未过期项数量 |
 | GET | `/v1/articles/{article_id}` | 单篇详情：标签 + 抽取结果 |
 | GET | `/v1/articles/{article_id}/checklist` | 申报准备清单；`article_not_found`/`checklist_not_found` 两种 404 分别用业务码 `40401`/`40402` 区分 |
-| POST | `/v1/articles/{article_id}/checklist` | 生成/复用申报清单，body `{"force": false}`：默认幂等，`force=true` 重新生成；404 `40401` / 409 `40902`；已有分析/清单生成任务持锁时也 409，业务码 `40901` |
+| POST | `/v1/articles/{article_id}/checklist` | 生成/复用申报清单，body `{"force": false}`：默认幂等（已有清单直接复用，不写库也不调 LLM，普通登录用户即可；需要生成或 `force=true` 时要求管理员/服务 key），`force=true` 重新生成；持锁后复查时按最新文章行重新判断资格；404 `40401` / 409 `40902`；已有分析/清单生成任务持锁时也 409，业务码 `40901` |
 | GET | `/v1/notifications?limit=20&unread_only=false` | 站内消息提醒（新分析出的项目申报公告）；`meta.total` 与列表同筛选，`meta.unread` 为当前登录用户的未读数（未登录只读模式为全库），写已读必须登录或服务级 API key，同一篇只提醒一次 |
 | POST | `/v1/notifications/{notification_id}/read` | 标记单条已读；不存在 404 |
 | POST | `/v1/notifications/read-all` | 全部标记已读，返回更新条数与 `unread: 0` |
@@ -506,7 +506,7 @@ docker compose run --rm insight python -m app prune --vacuum
 | `test_wire.py` | 统一响应信封：成功 `{code,msg,data}`、分页 `meta` 保留、401 业务码、422 `details`、404/409 业务码区分、`/health` 与 `/docs` 不包装、OpenAPI 信封/data schema/422 ApiError、ApiError 无 nullable、全部 /v1 操作的统一错误 schema、自定义 4xx 描述与 schema 保留 |
 | `test_accounts_api.py` | 账号与会话：登录成功/失败、Bearer 会话、改密、管理员用户/站点 CRUD、重置密码、操作日志、管理员自保护（不能禁用/降级自己） |
 | `test_notifications.py` | 项目申报公告生成通知、未读/单条已读/全部已读、`--force` 重分析不重复通知、404 |
-| `test_categories.py` | 分类词表自洽（末位 other、other.tags 为空、引用标签都存在、新增业务标签必须被某类引用）、词表外大类回落兜底且 conf=0、非 dict payload 回落、置信度夹取、并列按声明顺序、缺 `categories.json` 退回单级、类内打标白名单交集、兜底类只留 `domain` 组、分类 UPSERT 保留式写入、降级重跑保留分类但标签退回全词表、老库迁移补列与索引幂等、规则引擎用原始分比较（高分先命中不被低分翻盘）、词表缺兜底类时告警 |
+| `test_categories.py` | 分类词表自洽（末位 other、other.tags 为空、引用标签都存在、新增业务标签必须被某类引用）、词表外大类回落兜底且 conf=0、非 dict payload 回落、置信度夹取、并列按声明顺序、缺 `categories.json` 退回单级、类内打标白名单交集、兜底类只留 `domain` 组、分类 UPSERT 保留式写入、降级重跑保留分类但标签退回全词表、降级重跑抽取路由沿用库中保留类别、老库迁移补列与索引幂等、规则引擎用原始分比较（高分先命中不被低分翻盘）、词表缺兜底类时告警 |
 | `test_tagging.py` | 词表外标签丢弃、去重、max_tags 截断、规则引擎多标签 |
 | `test_extraction_rules.py` | 日期区间取右端、裸开始日期不当截止、带 HH:MM 的截止日期取结束日、中文两位数、闰日、规则引擎不标 verified；延期类 9 例（规则引擎取延长日、`normalize_deadline` 延期句式、`_pick_range` 取延长日、评审延长不顶替截止、右端缺年份跨年、跨句/跨填充分句、纯活动文本不算截止、「整改到/拖延至/修改至/更改至/截至+会议」不误判、另起话题句不继承截止语境、冒号/括号/月底变体、「延迟」同义词与跨分句取前句日期补年份） |
 | `test_extraction_categories.py` | 五类 schema 与 category 一一对应且字段非空；category 精确路由不被共享 tag 串类；无 category 保留旧标签路由；行业政策规则不造 deadline；人才规则抽截止/金额/联系方式 |
@@ -515,7 +515,7 @@ docker compose run --rm insight python -m app prune --vacuum
 | `test_checklist.py` | 规则顺序、缺字段跳过、verified 传递、列表扁平化、上限保留截止项、LLM 丢弃不可定位/编造事实/过短依据、数字子序列误判、引擎降级、缺清单补生成、JSON 损坏 |
 | `test_pipeline.py` | demo 端到端、重跑跳过、`field` 与 `due_before` 正交、空正文不入库、单篇失败不拖垮、失败提交只记已提交数、auto 回退原因写入 runs |
 | `test_concurrency.py` | 并发批次全部分析、小批量仍全部提交、`commit=False` 真正延迟提交 |
-| `test_jobs_prune.py` | job 执行与结果、队列上限 429、锁占用快速失败、stale job 标记与复用、prune 各表 dry-run/真删、保留 0 天 |
+| `test_jobs_prune.py` | job 执行与结果、队列上限 429、锁占用快速失败、stale job 标记与复用、job 持锁至终态写入、prune 各表 dry-run/真删、dry-run 只读不迁移、保留 0 天 |
 | `test_llm.py` | 429 重试成功、非对象 JSON 重试、401 不重试 |
 | `test_news_client.py` | `published_desc`、page_size 不超过上游 100、live 报错、auto 回退记录原因、分页、坏 `total_pages`、坏 `content_length`、详情异常不崩、4xx 不回退、去重、详情覆盖顺序 |
 | `test_search.py` | 检索层纯逻辑（`:memory:` 直插数据）：候选截断前按最新定序且保留最新 N 行、`published_at` 为空时按 `analyzed_at` 参与定序、短语映射闭集标签、子片段权重低于整词、空查询、未知词回落字面检索、标签命中压过纯正文命中、分数有界 `[0,1]`、无信号被过滤、按类分组且类内降序、未知词空 groups、正文命中不跨类复制、`per_category` 截断但 `count` 报全量、`categories` 过滤、默认不返回 body 且按需返回、`matched_tags`/`terms` 可排障、非 ASCII 大小写（Ärger/ÖBB/MÜLLER）不敏感、`\u2003`/`\u2009`/`\u2028` 等窄空格被折掉、同一处文本只计一次（含重叠出现）、`matched_terms` 不含被长形态吃掉的形态、高频短词记账不退化成 O(n²)、候选集截断只在真丢行时告警 |

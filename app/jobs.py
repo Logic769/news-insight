@@ -123,40 +123,50 @@ class JobManager:
             except Exception:
                 LOG.exception("回写任务失败状态也失败 %s", job_id)
             return
+        # 拿到锁后一直持有到终态写入完成：释放锁与写 succeeded 之间的空档里，
+        # CLI/新进程的 stale 清理会把这个仍在收尾的作业误标为 failed 并留下
+        # 「进程重启，任务中断」的错误文案。锁覆盖整个生命周期即可消除该竞态。
+        # 不用阻塞等待：同步 /v1/analyze 正在跑长批时，job 若一直等锁会长时间
+        # 显示 running。直接失败，语义与同步端点的 409 对齐。
+        if not ANALYZE_LOCK.acquire(blocking=False):
+            self._finish_failed(job_id, JobQueueFull("已有分析任务在运行，请稍后重试"))
+            return
         try:
-            # 不用阻塞等待：同步 /v1/analyze 正在跑长批时，job 若一直等锁会
-            # 长时间显示 running。直接失败，语义与同步端点的 409 对齐。
-            if not ANALYZE_LOCK.acquire(blocking=False):
-                raise JobQueueFull("已有分析任务在运行，请稍后重试")
             try:
                 result = analyze_batch(
                     self.settings, limit=limit, force=force, concurrency=concurrency
                 )
-            finally:
-                ANALYZE_LOCK.release()
-        except Exception as exc:  # job failure must be visible, never retried silently
-            LOG.exception("分析任务失败 %s", job_id)
+            except Exception as exc:  # job failure must be visible, never retried silently
+                self._finish_failed(job_id, exc)
+                return
             conn = db.connect(self.settings.db_path)
             try:
-                run_id = getattr(exc, "run_id", None)
+                # error="" 清掉可能残留的中断文案（例如被误标后又成功写回的旧实现）。
                 db.update_analysis_job(
-                    conn,
-                    job_id,
-                    status="failed",
-                    error=f"{type(exc).__name__}: {exc}",
-                    result={"run_id": run_id} if run_id is not None else None,
-                    finished=True,
+                    conn, job_id, status="succeeded", result=result, error="", finished=True
                 )
             finally:
                 conn.close()
-            return
-        conn = db.connect(self.settings.db_path)
-        try:
-            db.update_analysis_job(conn, job_id, status="succeeded", result=result, finished=True)
         finally:
-            conn.close()
+            ANALYZE_LOCK.release()
         # 每批成功后顺手清理过期数据，长驻服务无需等重启
         try:
             prune(self.settings)
         except Exception:
             LOG.exception("批次成功后的定期清理失败")
+
+    def _finish_failed(self, job_id: str, exc: BaseException) -> None:
+        LOG.error("分析任务失败 %s: %s", job_id, exc, exc_info=exc)
+        conn = db.connect(self.settings.db_path)
+        try:
+            run_id = getattr(exc, "run_id", None)
+            db.update_analysis_job(
+                conn,
+                job_id,
+                status="failed",
+                error=f"{type(exc).__name__}: {exc}",
+                result={"run_id": run_id} if run_id is not None else None,
+                finished=True,
+            )
+        finally:
+            conn.close()

@@ -102,13 +102,20 @@ def _digit_signature(text: str) -> str:
     return "|".join(str(int(d)) for d in re.findall(r"\d+", text))
 
 
+_PHONE_TOKEN_RE = re.compile(r"(?:1[3-9]\d{9}|\d{3,4}[- ]?\d{6,8})")
+
+
 def _token_supported(token: str, evidence: str) -> bool:
     # Phone numbers compare digit runs so "010-58882999" and "01058882999"
     # match, without letting a date's separator style pass by accident.
+    # 逐个候选号码比较：把整段证据的数字拼起来会把「分机123」或相邻编号
+    # 拼进电话号码（漏判），也会把两个独立编号拼成号码（误判）。
     if re.fullmatch(r"(?:1[3-9]\d{9}|\d{3,4}[- ]?\d{6,8})", token):
         digits = re.sub(r"\D", "", token)
-        ev_digits = re.sub(r"\D", "", evidence)
-        return re.search(rf"(?<!\d){re.escape(digits)}(?!\d)", ev_digits) is not None
+        return any(
+            re.sub(r"\D", "", candidate) == digits
+            for candidate in _PHONE_TOKEN_RE.findall(evidence)
+        )
     # Numeric boundary, not a plain substring: "2026-4-2" must not be backed
     # by "2026-4-20" and "500元" must not be backed by "1500元".  A unit may
     # be followed by ASCII context ("500万元B类") so only digits bound it.

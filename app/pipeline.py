@@ -105,6 +105,14 @@ def _analyze_one(
             scope = tags_for_category(categories, tags, hit.category_id)
             score_category = hit.category_id
             score_confidence = hit.confidence if hit.category_id else None
+        else:
+            # 降级重跑（categories.json 缺失）：本次不做分类，写入端会保留历史
+            # category；抽取路由沿用同一类别，保证抽取结果与保留的类别一致，
+            # 而不是退回标签路由把别的类别的抽取事实写进来。
+            stored_category = str(getattr(art, "stored_category", "") or "")
+            if stored_category:
+                result.category = stored_category
+                score_category = stored_category
         # 独立的一次语义相关性评分：与分类、打标分开调用，避免把两个目标揉进
         # 同一个提示词后互相稀释。放在分类之后，是为了让规则降级也能用上分类
         # 先验；同时保证 other/空白名单等提前返回的路径仍带上分数。
@@ -327,6 +335,7 @@ def analyze_batch(
             LOG.warning(note)
 
         analyzed_set = set() if force else db.analyzed_ids(conn)
+        stored_categories = {} if categories else db.analyzed_categories(conn)
         # Only hydrate articles that will actually enter the analysis queue.  The
         # old order fetched detail for every already-analysed row in the batch
         # (a full upstream round-trip per row) just to skip it afterwards.
@@ -352,6 +361,8 @@ def analyze_batch(
                 error_notes.append(f"{art.id}: 正文缺失，待重试")
                 LOG.warning("正文缺失，跳过分析（不入库，下次重试） %s", art.id)
                 continue
+            if stored_categories.get(current.id):
+                current.stored_category = stored_categories[current.id]
             pending.append(current)
 
         if regen_pending:

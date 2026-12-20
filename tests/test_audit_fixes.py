@@ -191,6 +191,9 @@ def test_checklist_fact_token_requires_numeric_boundary():
     assert _token_supported("500万元", "500万元B类") is True
     assert _token_supported("01058882999", "咨询电话：010-58882999") is True
     assert _token_supported("01058882999", "咨询电话：010-5888299x") is False
+    # 逐个候选号码比较：分机号不能被拼进号码；两个独立编号也不能被拼成号码。
+    assert _token_supported("010-58882999", "咨询电话：010-58882999，分机123。") is True
+    assert _token_supported("01058882999", "区域编号010，项目编码58882999。") is False
 
 
 def test_checklist_input_accepts_project_category_without_legacy_tag():
@@ -224,7 +227,8 @@ def test_html_sanitizer_strips_active_content():
         '<p>前</p><embed src="x"><p>后</p><svg />尾'
     ) == "<p>前</p><p>后</p>尾"
     assert "//evil.com" not in (html_sanitize.sanitize_body_html('<a href="//evil.com">x</a>') or "")
-    assert "\\\\evil.com" not in (html_sanitize.sanitize_body_html('<a href="/\\evil.com">x</a>') or "")
+    # 输入里的 "/\evil.com" 运行时只有一个反斜线；断言完整输出，确保 href 被移除。
+    assert html_sanitize.sanitize_body_html('<a href="/\\evil.com">x</a>') == "<a>x</a>"
 
 
 def test_store_and_read_article_sanitizes_body_html(tmp_path):
@@ -308,6 +312,36 @@ def test_checklist_post_requires_operator(client):
     assert resp.status_code == 403
 
 
+def test_checklist_post_reuses_existing_for_regular_user_without_operator_rights(client):
+    """复用已有清单不写库也不调 LLM：普通登录用户默认 POST 应直接返回已有记录。"""
+    headers = {"X-API-Key": "secret"}
+    client.post("/v1/analyze", params={"limit": 1}, headers=headers)
+    existing = client.get("/v1/articles/a1f0c3e2b7d94a51/checklist", headers=headers)
+    assert existing.status_code == 200
+    settings = client.app.state.settings
+    conn = db.connect(settings.db_path)
+    try:
+        auth.create_user(conn, username="u3", password="User@12345", role="user")
+    finally:
+        conn.close()
+    token = client.post(
+        "/v1/auth/login", json={"username": "u3", "password": "User@12345"}
+    ).json()["data"]["token"]
+    reused = client.post(
+        "/v1/articles/a1f0c3e2b7d94a51/checklist",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert reused.status_code == 200
+    assert reused.json()["data"]["generated_at"] == existing.json()["data"]["generated_at"]
+    # 真正需要生成（force）时仍要求操作员权限
+    forced = client.post(
+        "/v1/articles/a1f0c3e2b7d94a51/checklist",
+        json={"force": True},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert forced.status_code == 403
+
+
 def test_no_auth_mode_rejects_cross_site_post(tmp_path, monkeypatch):
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     monkeypatch.setenv("NEWS_SOURCE_MODE", "demo")
@@ -344,6 +378,32 @@ def test_admin_summary_does_not_double_count_job_runs(tmp_path):
         conn.commit()
         stats = accounts.admin_summary(conn, days=7)
         assert stats["jobs"]["succeeded"] == 2  # j1 + run2; run1 (job) not double-counted
+    finally:
+        conn.close()
+
+
+def test_admin_summary_counts_partial_failed_job_as_failed_without_stealing_success(tmp_path):
+    """单个快照分桶：succeeded 且 errors>0 的作业记失败，不影响同窗口其他成功作业。"""
+    path = tmp_path / "s.db"
+    db.init_db(path)
+    conn = db.connect(path)
+    try:
+        now = db._now()
+        conn.execute(
+            "INSERT INTO analysis_jobs (id,status,payload,result,created_at,finished_at) VALUES (?,?,?,?,?,?)",
+            ("ok1", "succeeded", "{}", json.dumps({"run_id": 1, "errors": 0}), now, now),
+        )
+        conn.execute(
+            "INSERT INTO analysis_jobs (id,status,payload,result,created_at,finished_at) VALUES (?,?,?,?,?,?)",
+            ("partial", "succeeded", "{}", json.dumps({"run_id": 2, "errors": 1}), now, now),
+        )
+        conn.execute(
+            "INSERT INTO analysis_jobs (id,status,payload,result,created_at,finished_at) VALUES (?,?,?,?,?,?)",
+            ("running", "running", "{}", None, now, None),
+        )
+        conn.commit()
+        stats = accounts.admin_summary(conn, days=7)
+        assert stats["jobs"] == {"succeeded": 1, "failed": 1, "running": 1}
     finally:
         conn.close()
 

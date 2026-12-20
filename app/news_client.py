@@ -67,6 +67,8 @@ class NewsArticle:
     body_html: str | None = None
     # False = 详情接口没拿到（正文为空不代表文章没正文），调用方不应据此定档
     body_ok: bool = True
+    # 库中已保存的大类（categories.json 缺失的降级重跑时沿用，不来自上游）
+    stored_category: str = ""
 
     @property
     def body(self) -> str:

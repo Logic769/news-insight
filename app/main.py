@@ -1605,8 +1605,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         默认复用已有清单（幂等）；只有 force=true 才重新调用生成器。生成失败或
         文章不适用时返回可解释错误，不把「没有清单」伪装成 404 空结果。
+        复用已有清单不写库也不调用 LLM，不要求操作员权限；只有真正要生成
+        （无可用清单或 force=true）时才校验操作员权限，保留普通登录用户原有
+        的只读复用流程。
         """
-        _require_operator(request)
         s: Settings = app.state.settings
         force = bool(payload and payload.force)
         conn = _write_conn(s)
@@ -1640,18 +1642,46 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         if existing is not None:
             return _checklist_data(row, existing)
+        _require_operator(request)
         # 清单生成会调用 LLM，和批量分析共用同一把非阻塞锁：既防重复烧 token，
         # 也避免多个并发 force 请求把上游打满。拿不到锁时明确返回 409。
         if not ANALYZE_LOCK.acquire(blocking=False):
             raise HTTPException(status_code=409, detail="已有分析或清单生成任务在运行，请稍后再试")
         try:
-            # 等锁期间可能已有别的请求生成完成；非 force 必须在持锁后复查，避免重复调用 LLM。
+            # 等锁期间可能已有别的请求生成完成，或批处理完成重分类并删除了旧清单：
+            # 非 force 必须在持锁后复查，并且按最新的文章行重新判断资格，
+            # 避免按锁前的旧类别/旧正文重新写入已失效的清单。
             if not force:
                 conn = _write_conn(s)
                 try:
+                    fresh_row = db.get_article(conn, article_id)
                     existing = db.get_checklist(conn, article_id)
                 finally:
                     conn.close()
+                if fresh_row is None:
+                    return JSONResponse(
+                        status_code=404,
+                        content={
+                            "error": {
+                                "code": "article_not_found",
+                                "status": 404,
+                                "message": f"未找到已分析文章: {article_id}",
+                            }
+                        },
+                    )
+                row = fresh_row
+                source = checklist_service.checklist_input_from_detail(row)
+                if source is None:
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "error": {
+                                "code": "checklist_not_applicable",
+                                "status": 409,
+                                "message": "该文章不是项目申报类，或缺少可用的申报要素/正文，无法生成清单",
+                            }
+                        },
+                    )
                 if existing is not None:
                     return _checklist_data(row, existing)
             result = checklist_service.build_for_input(s, source)

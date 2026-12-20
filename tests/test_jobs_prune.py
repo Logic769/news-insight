@@ -250,3 +250,68 @@ def test_prune_skips_quietly_on_readonly_database(settings):
 def test_retention_zero_means_keep_forever(settings):
     result = prune(settings, days=0)
     assert result["skipped"] is True
+
+
+def test_prune_dry_run_does_not_migrate_or_write(settings):
+    """预览只读：不跑 init_db 迁移、不写库，也不改变 user_version 与已有归一列。"""
+    db.init_db(settings.db_path)
+    conn = db.connect(settings.db_path)
+    try:
+        conn.execute(
+            "INSERT INTO analyzed_articles (article_id, source, url, title, analyzed_at)"
+            " VALUES ('old1', 's', 'u', 't', '2000-01-01 00:00:00')"
+        )
+        conn.execute("PRAGMA user_version = 1")
+        conn.commit()
+    finally:
+        conn.close()
+    before = settings.db_path.read_bytes()
+    dry = prune(settings, days=90, dry_run=True)
+    assert dry["deleted"]["analyzed_articles"] == 1
+    assert settings.db_path.read_bytes() == before
+    conn = db.connect(settings.db_path)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM analyzed_articles").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_job_keeps_analyze_lock_until_status_is_written(settings, monkeypatch):
+    """释放锁与写 succeeded 之间不能让 CLI/新进程把仍在收尾的作业标成 failed。"""
+    from app import jobs as jobs_mod
+
+    db.init_db(settings.db_path)
+    manager = JobManager(settings)
+    lock_state: dict[str, bool] = {}
+
+    def fake_batch(settings_, limit, force, concurrency):
+        return {"analyzed": 0}
+
+    original_update = db.update_analysis_job
+
+    def spying_update(conn, job_id, **kwargs):
+        if kwargs.get("status") == "succeeded":
+            # 写终态时锁必须仍被持有：另一个进程此时拿不到锁，不会误标 stale。
+            lock_state["held"] = not ANALYZE_LOCK.acquire(blocking=False)
+        return original_update(conn, job_id, **kwargs)
+
+    monkeypatch.setattr(jobs_mod, "analyze_batch", fake_batch)
+    monkeypatch.setattr(db, "update_analysis_job", spying_update)
+    try:
+        job = manager.submit(limit=1, force=False)
+        deadline = time.time() + 10
+        current = None
+        while time.time() < deadline:
+            conn = db.connect(settings.db_path)
+            try:
+                current = db.get_analysis_job(conn, job["id"])
+            finally:
+                conn.close()
+            if current and current["status"] in ("succeeded", "failed"):
+                break
+            time.sleep(0.05)
+        assert current is not None and current["status"] == "succeeded", current
+        assert lock_state.get("held") is True
+    finally:
+        manager.shutdown()
