@@ -109,3 +109,8 @@ class ProcessFileLock:
             self._thread_lock.release()
         except RuntimeError:
             pass
+
+
+def job_lease_lock(data_dir: str | Path, job_id: str) -> ProcessFileLock:
+    """单个分析作业的所属权租约：持锁即所属进程仍活着。"""
+    return ProcessFileLock(filename=f".insight.job-{job_id}.lock", data_dir=data_dir)

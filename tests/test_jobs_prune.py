@@ -317,6 +317,89 @@ def test_job_keeps_analyze_lock_until_status_is_written(settings, monkeypatch):
         manager.shutdown()
 
 
+def _pause_executor(manager, monkeypatch):
+    """把 submit() 已入队、尚未派发的作业钉在原地，供确定性并发测试摆布时序。"""
+    pending = []
+
+    def _submit(fn, *args):
+        pending.append((fn, args))
+
+    monkeypatch.setattr(manager._executor, "submit", _submit)
+    return pending
+
+
+def test_queued_job_lease_blocks_stale_recovery_then_lock_acquired_after_release(
+    settings, monkeypatch
+):
+    """排队中的作业仍是活作业：stale 回收不能误标；锁空闲后执行器应照常成功。"""
+    from app import jobs as jobs_mod
+
+    db.init_db(settings.db_path)
+    manager = JobManager(settings)
+    pending = _pause_executor(manager, monkeypatch)
+    monkeypatch.setattr(jobs_mod, "analyze_batch", lambda *a, **k: {"analyzed": 0})
+    try:
+        job = manager.submit(limit=1, force=False)
+        conn = db.connect(settings.db_path)
+        try:
+            assert db.get_analysis_job(conn, job["id"])["status"] == "queued"
+            assert db.mark_stale_jobs_failed(conn) == 0
+            current = db.get_analysis_job(conn, job["id"])
+            assert current["status"] == "queued"
+            assert current["finished_at"] is None
+            assert current["error"] is None
+        finally:
+            conn.close()
+
+        fn, args = pending.pop()
+        fn(*args)  # stale 恢复已结束（锁已释放）后，执行器才来取 ANALYZE_LOCK
+        conn = db.connect(settings.db_path)
+        try:
+            current = db.get_analysis_job(conn, job["id"])
+            assert current["status"] == "succeeded", current
+            assert current["error"] == ""
+        finally:
+            conn.close()
+    finally:
+        manager.shutdown()
+
+
+def test_queued_job_when_analyze_lock_held_before_release_fails_fast_not_poisoned(
+    settings, monkeypatch
+):
+    """锁在 stale 恢复后仍未释放：执行器取锁失败是正常的快速失败，不是中断误标。"""
+    db.init_db(settings.db_path)
+    manager = JobManager(settings)
+    pending = _pause_executor(manager, monkeypatch)
+    assert ANALYZE_LOCK.acquire(blocking=False)
+    try:
+        job = manager.submit(limit=1, force=False)
+        conn = db.connect(settings.db_path)
+        try:
+            assert db.mark_stale_jobs_failed(conn) == 0
+            current = db.get_analysis_job(conn, job["id"])
+            assert current["status"] == "queued"
+            assert current["finished_at"] is None
+            assert current["error"] is None
+        finally:
+            conn.close()
+
+        fn, args = pending.pop()
+        fn(*args)  # 锁还没释放，执行器此时去取锁
+        conn = db.connect(settings.db_path)
+        try:
+            current = db.get_analysis_job(conn, job["id"])
+            assert current["status"] == "failed", current
+            assert "已有分析任务" in (current.get("error") or "")
+            assert "进程重启" not in (current.get("error") or "")
+            assert current["finished_at"] is not None
+        finally:
+            conn.close()
+    finally:
+        ANALYZE_LOCK.release()
+        manager.shutdown()
+
+
 def test_prune_dry_run_on_old_database_missing_tables_is_safe(settings):
     """旧库缺表时预览不抛 no such table、不写库，明确提示先初始化。"""
     import sqlite3 as _sqlite3

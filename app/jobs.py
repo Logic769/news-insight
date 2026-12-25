@@ -13,7 +13,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 from app import db
-from app.lockfile import ProcessFileLock
+from app.lockfile import ProcessFileLock, job_lease_lock
 from app.pipeline import analyze_batch
 from app.prune import prune
 from app.settings import Settings
@@ -78,6 +78,7 @@ class JobManager:
 
     def submit(self, *, limit: int, force: bool, concurrency: int | None = None) -> dict:
         payload = {"limit": limit, "force": force, "concurrency": concurrency}
+        job_lock: ProcessFileLock | None = None
         with self._submit_lock:
             conn = db.connect(self.settings.db_path, busy_timeout_ms=_SUBMIT_BUSY_TIMEOUT_MS)
             try:
@@ -94,20 +95,47 @@ class JobManager:
                         f"排队作业已达上限 {self.settings.max_pending_jobs}，请稍后重试"
                     )
                 job_id = uuid.uuid4().hex
+                # 所属权租约：从 INSERT 前一直持有到终态写完。stale 回收只有
+                # 在确认这把锁没人持有时才敢动，排队窗口的活作业不会被误标。
+                lease = job_lease_lock(self.settings.data_dir, job_id)
+                if not lease.acquire(blocking=False):
+                    raise RuntimeError(f"无法获取分析作业 {job_id} 的所属权租约")
+                job_lock = lease
                 db.create_analysis_job(conn, job_id=job_id, payload=payload, commit=False)
                 conn.commit()
                 job = db.get_analysis_job(conn, job_id)
             except BaseException:
                 if conn.in_transaction:
                     conn.rollback()
+                if job_lock is not None:
+                    job_lock.release()
                 raise
             finally:
                 conn.close()
-        self._executor.submit(self._run, job_id, limit, force, concurrency)
+        assert job_lock is not None
+        try:
+            self._executor.submit(self._run, job_id, limit, force, concurrency, job_lock)
+        except BaseException:
+            job_lock.release()
+            raise
         assert job is not None
         return job
 
-    def _run(self, job_id: str, limit: int, force: bool, concurrency: int | None) -> None:
+    def _run(
+        self,
+        job_id: str,
+        limit: int,
+        force: bool,
+        concurrency: int | None,
+        job_lock: ProcessFileLock | None = None,
+    ) -> None:
+        try:
+            self._run_job(job_id, limit, force, concurrency)
+        finally:
+            if job_lock is not None:
+                job_lock.release()
+
+    def _run_job(self, job_id: str, limit: int, force: bool, concurrency: int | None) -> None:
         try:
             conn = db.connect(self.settings.db_path)
             try:

@@ -20,6 +20,7 @@ from typing import Any
 
 from app import html_sanitize
 from app import search as search_mod
+from app.lockfile import job_lease_lock
 from app.tagging import TagDef
 
 LOG = logging.getLogger("news_insight.db")
@@ -890,14 +891,41 @@ def count_active_analysis_jobs(conn: sqlite3.Connection) -> int:
 
 
 def mark_stale_jobs_failed(conn: sqlite3.Connection) -> int:
-    """The in-process executor cannot resume after a restart; surface that instead of a silent stuck job."""
-    cur = conn.execute(
-        "UPDATE analysis_jobs SET status='failed', error=COALESCE(error, '进程重启，任务中断'), finished_at=?"
-        " WHERE status IN ('queued','running')",
-        (_now(),),
-    )
-    conn.commit()
-    return int(cur.rowcount)
+    """回收确实已无所属进程的 queued/running 作业，不能只看 status 就判中断。
+
+    submit() 先把作业写成 queued，执行器之后才去拿 ANALYZE_LOCK。若在
+    这个排队窗口用锁的归属粗略判定「进程重启」，活作业会被误标 failed。
+    JobManager.submit() 为每个作业持有 .insight.job-<id>.lock 租约，直到
+    终态写入后才释放：能拿到租约 → 所属进程已退出（OS 释放文件锁）→ 可回收；
+    拿不到 → 所属进程还活着 → 跳过。
+    """
+    rows = conn.execute(
+        "SELECT id FROM analysis_jobs WHERE status IN ('queued','running')"
+    ).fetchall()
+    if not rows:
+        return 0
+    db_file = conn.execute("PRAGMA database_list").fetchone()[2]
+    if not db_file:  # 无文件库无从核对租约，宁可不动
+        return 0
+    data_dir = Path(db_file).parent
+    marked = 0
+    for row in rows:
+        job_id = row["id"]
+        lease = job_lease_lock(data_dir, job_id)
+        if not lease.acquire(blocking=False):
+            continue
+        try:
+            cur = conn.execute(
+                "UPDATE analysis_jobs SET status='failed',"
+                " error=COALESCE(error, '进程重启，任务中断'), finished_at=?"
+                " WHERE id=? AND status IN ('queued','running')",
+                (_now(), job_id),
+            )
+            conn.commit()
+            marked += int(cur.rowcount)
+        finally:
+            lease.release()
+    return marked
 
 
 # _TIME_EXPR / _DAY_EXPR 定义在文件上方（_POST_MIGRATION_SQL 之前），因为索引 DDL
