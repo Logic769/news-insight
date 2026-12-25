@@ -890,7 +890,9 @@ def count_active_analysis_jobs(conn: sqlite3.Connection) -> int:
     return int(row[0])
 
 
-def mark_stale_jobs_failed(conn: sqlite3.Connection) -> int:
+def mark_stale_jobs_failed(
+    conn: sqlite3.Connection, *, data_dir: str | Path | None = None
+) -> int:
     """回收确实已无所属进程的 queued/running 作业，不能只看 status 就判中断。
 
     submit() 先把作业写成 queued，执行器之后才去拿 ANALYZE_LOCK。若在
@@ -904,14 +906,18 @@ def mark_stale_jobs_failed(conn: sqlite3.Connection) -> int:
     ).fetchall()
     if not rows:
         return 0
-    db_file = conn.execute("PRAGMA database_list").fetchone()[2]
-    if not db_file:  # 无文件库无从核对租约，宁可不动
-        return 0
-    data_dir = Path(db_file).parent
+    if data_dir is None:
+        # SQLite 可能把路径解析为真实路径，和 settings.data_dir 不一致；调用方
+        # 有 settings 时应显式传入，保证与 submit() 用的是同一目录。
+        db_file = conn.execute("PRAGMA database_list").fetchone()[2]
+        if not db_file:  # 无文件库无从核对租约，宁可不动
+            return 0
+        data_dir = Path(db_file).parent
+    lease_dir = Path(data_dir)
     marked = 0
     for row in rows:
         job_id = row["id"]
-        lease = job_lease_lock(data_dir, job_id)
+        lease = job_lease_lock(lease_dir, job_id)
         if not lease.acquire(blocking=False):
             continue
         try:

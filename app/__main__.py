@@ -106,7 +106,7 @@ def main() -> int:
         # linger as queued forever.
         conn = db.connect(settings.db_path)
         try:
-            stale = db.mark_stale_jobs_failed(conn)
+            stale = db.mark_stale_jobs_failed(conn, data_dir=settings.data_dir)
             if stale:
                 logging.getLogger("news_insight.main").warning(
                     "CLI 标记 %d 个中断的旧分析任务为 failed", stale

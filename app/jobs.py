@@ -56,7 +56,7 @@ class JobManager:
         try:
             conn = db.connect(self.settings.db_path)
             try:
-                count = db.mark_stale_jobs_failed(conn)
+                count = db.mark_stale_jobs_failed(conn, data_dir=self.settings.data_dir)
                 if count:
                     LOG.warning("标记 %d 个中断的旧分析任务为 failed", count)
             except sqlite3.OperationalError as exc:
@@ -114,10 +114,13 @@ class JobManager:
                 conn.close()
         assert job_lock is not None
         try:
-            self._executor.submit(self._run, job_id, limit, force, concurrency, job_lock)
+            future = self._executor.submit(
+                self._run, job_id, limit, force, concurrency, job_lock
+            )
         except BaseException:
             job_lock.release()
             raise
+        future.add_done_callback(lambda f: job_lock.release() if f.cancelled() else None)
         assert job is not None
         return job
 

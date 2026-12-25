@@ -321,8 +321,13 @@ def _pause_executor(manager, monkeypatch):
     """把 submit() 已入队、尚未派发的作业钉在原地，供确定性并发测试摆布时序。"""
     pending = []
 
+    class _PausedFuture:
+        def add_done_callback(self, callback):
+            return None
+
     def _submit(fn, *args):
         pending.append((fn, args))
+        return _PausedFuture()
 
     monkeypatch.setattr(manager._executor, "submit", _submit)
     return pending
@@ -397,6 +402,51 @@ def test_queued_job_when_analyze_lock_held_before_release_fails_fast_not_poisone
             conn.close()
     finally:
         ANALYZE_LOCK.release()
+        manager.shutdown()
+
+
+def test_shutdown_cancels_queued_job_and_releases_its_lease(settings, monkeypatch):
+    """shutdown(cancel_futures=True) 撤掉的排队作业不进 _run，也必须释放租约。"""
+    import threading
+
+    from app import jobs as jobs_mod
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking_batch(*_a, **_k):
+        started.set()
+        release.wait(10)
+        return {"analyzed": 0}
+
+    monkeypatch.setattr(jobs_mod, "analyze_batch", blocking_batch)
+    db.init_db(settings.db_path)
+    manager = JobManager(settings)
+    try:
+        blocker = manager.submit(limit=1, force=False)
+        assert started.wait(5)
+        cancelled = manager.submit(limit=2, force=False)
+        manager.shutdown()
+        release.set()
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            conn = db.connect(settings.db_path)
+            try:
+                blocker_status = db.get_analysis_job(conn, blocker["id"])["status"]
+            finally:
+                conn.close()
+            if blocker_status in ("succeeded", "failed"):
+                break
+            time.sleep(0.05)
+        conn = db.connect(settings.db_path)
+        try:
+            assert db.get_analysis_job(conn, cancelled["id"])["status"] == "queued"
+            assert db.mark_stale_jobs_failed(conn) == 1
+            assert db.get_analysis_job(conn, cancelled["id"])["status"] == "failed"
+        finally:
+            conn.close()
+    finally:
+        release.set()
         manager.shutdown()
 
 
