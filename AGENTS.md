@@ -12,7 +12,7 @@
 
 1. **分大类** —— 先单选一个一级分类（项目申报 / 行业政策 / 人才申报 / 企业资质申报 / 资金补贴 / 兜底 `other`），类别定义在 `categories.json`；
 2. **打标签** —— 只能从该类允许的受控标签（闭集多标签）中选择，模型不许自造标签，也拿不到别的类的标签；
-3. **抽关键线索** —— 标签命中 schema 的 `trigger_tags` 后，进入 schema 驱动的事实抽取（例如项目申报的申报主体、材料清单、截止时间、资助额度、申报渠道）；
+3. **抽关键线索** —— 文章归入唯一大类后，按 schema 的 `category` 命中该类专属字段，进入 schema 驱动的事实抽取（项目申报看申报主体/材料/截止时间/资助额度/申报渠道；行业政策看文号/政策类型/施行日期/有效期/主要举措；人才、资质、资金补贴各有独立字段）；
 4. **出准备清单** —— 把抽到的事实按申报执行顺序排成可直接照做的清单（确认项目 → 核对资格 → 备材料 → 系统填报 → 核对经费 → 记下咨询方式 → 截止前提交），每项标注原文依据或「流程建议」；
 5. **落库 + 出接口** —— 结果存独立 SQLite，通过 FastAPI 的 `/v1` 暴露，供后续业务系统消费。
 
@@ -100,7 +100,11 @@ news-insight/
 │       ├── categories.json    # 一级分类词表（6 类：5 大类 + other 兜底）
 │       ├── tags.json          # 受控标签词表（45 个标签，3 个分组）
 │       └── schemas/
-│           └── project_application.json   # 申报关键线索 schema（9 字段）
+│           ├── project_application.json       # 项目申报 schema（10 字段）
+│           ├── industry_policy.json           # 行业政策 schema（9 字段）
+│           ├── talent_application.json        # 人才申报 schema（11 字段）
+│           ├── enterprise_certification.json  # 企业资质 schema（12 字段）
+│           └── funding_subsidy.json           # 资金补贴 schema（12 字段）
 ├── fixtures/articles.json     # demo 模式内置 4 篇新闻
 ├── tests/                     # pytest：test_*.py 共 23 个
 ├── tools/yaml_lint.py         # CI 的 YAML 门禁脚本（拒绝重复映射键；支持多文档；不误杀 << 合并键）
@@ -126,7 +130,7 @@ news-insight/
 | `load_categories()` / `classify_article()` | `app/tagging.py` | 读 `vocab/categories.json`；单选一级分类，LLM 不可用时降级规则引擎，缺文件退回单级打标 |
 | `tags_for_category()` / `tags_for_unclassified()` | `app/tagging.py` | 把二级标签收窄到大类白名单；兜底类只保留 `domain` 组 |
 | `tag_article()` | `app/tagging.py` | 返回 `(hits, engine)`；有 LLM 走模型，失败或无凭证降级规则引擎 |
-| `load_schemas()` / `extract_article()` | `app/extraction.py` | 按 `trigger_tags` 路由 schema；日期归一与原文定位校验 |
+| `load_schemas()` / `extract_article()` | `app/extraction.py` | 按 `category` 路由 schema（旧调用可用 `trigger_tags`）；日期归一与原文定位校验 |
 | `build_checklist()` | `app/checklist.py` | 由已抽取事实生成准备清单；LLM 失败降级规则引擎 |
 | `checklist_input_from_detail()` / `build_for_input()` | `app/checklist_service.py` | 从文章详情构造清单输入（要求项目申报标签、抽取块与正文）；API 与 pipeline 共用的生成入口 |
 | `analyze_batch()` | `app/pipeline.py` | 单批次全流程编排，返回本次统计 |
@@ -178,7 +182,7 @@ GET /v1/articles、/v1/articles/{id}、/v1/articles/{id}/checklist、/v1/extract
 
 ### 并发与写入模型（关键）
 
-1. **文章级并发，篇内串行**：`ANALYZE_CONCURRENCY`（默认 100，上限 200）控制同时在途的文章数；每篇文章内部依次「受控行业 → 语义相关性 → 分大类 → 类内打标 → 每个命中 schema 各一次抽取 →（命中申报时）清单」；当前只有 1 个 schema，因此最多 6 次 LLM 调用（归到 `other` 时是行业、语义评分、分类 3 次），**不合并、不省略**——质量优先。
+1. **文章级并发，篇内串行**：`ANALYZE_CONCURRENCY`（默认 100，上限 200）控制同时在途的文章数；每篇文章内部依次「受控行业 → 语义相关性 → 分大类 → 类内打标 → 按该大类 schema 抽取 →（命中申报时）清单」；当前五类各 1 个 schema，每篇固定只跑所属大类的那一个，因此仍最多 6 次 LLM 调用（归到 `other` 时是行业、语义评分、分类 3 次），**不合并、不省略**——质量优先。
 2. **worker 不碰 SQLite**：`_analyze_one()` 只做网络与计算，返回 `_AnalysisResult`；所有写库由主线程 `_persist_result()` 完成。SQLite 只有一个写者，这是避免 `database is locked` 的核心约定，改并发相关代码时不得破坏。
 3. **批量提交**：`ANALYZE_WRITE_BATCH`（默认 50）篇提交一次；`save_analysis(commit=False)` 在没有外层事务时会显式 `BEGIN`，否则 SAVEPOINT 的 RELEASE 会立即提交、批量提交退化为逐篇提交。
 4. **单篇失败隔离**：入库用 SAVEPOINT，一篇失败只回滚该篇并计入 `errors`，批次继续；批次级异常会 rollback 并写 `runs.finished_at`，不留永久「运行中」的孤儿行。
@@ -214,7 +218,7 @@ GET /v1/articles、/v1/articles/{id}、/v1/articles/{id}/checklist、/v1/extract
 | GET | `/v1/todos?limit=5` | 首页近期截止：从项目申报抽取结果的 `deadline` 取未过期项，按剩余天数升序；`meta.total` 是全部未过期项数量 |
 | GET | `/v1/articles/{article_id}` | 单篇详情：标签 + 抽取结果 |
 | GET | `/v1/articles/{article_id}/checklist` | 申报准备清单；`article_not_found`/`checklist_not_found` 两种 404 分别用业务码 `40401`/`40402` 区分 |
-| POST | `/v1/articles/{article_id}/checklist` | 生成/复用申报清单，body `{"force": false}`：默认幂等，`force=true` 重新生成；404 `40401` / 409 `40902`；已有分析/清单生成任务持锁时也 409，业务码 `40901` |
+| POST | `/v1/articles/{article_id}/checklist` | 生成/复用申报清单，body `{"force": false}`：默认幂等（已有清单直接复用，不写库也不调 LLM，普通登录用户即可；需要生成或 `force=true` 时要求管理员/服务 key），`force=true` 重新生成；持锁后复查时按最新文章行重新判断资格；404 `40401` / 409 `40902`；已有分析/清单生成任务持锁时也 409，业务码 `40901` |
 | GET | `/v1/notifications?limit=20&unread_only=false` | 站内消息提醒（新分析出的项目申报公告）；`meta.total` 与列表同筛选，`meta.unread` 为当前登录用户的未读数（未登录只读模式为全库），写已读必须登录或服务级 API key，同一篇只提醒一次 |
 | POST | `/v1/notifications/{notification_id}/read` | 标记单条已读；不存在 404 |
 | POST | `/v1/notifications/read-all` | 全部标记已读，返回更新条数与 `unread: 0` |
@@ -227,7 +231,7 @@ GET /v1/articles、/v1/articles/{id}、/v1/articles/{id}/checklist、/v1/extract
 - **鉴权**：设置 `INSIGHT_API_KEY` 后，除 `/health`、`/docs`、`/redoc`、`/openapi.json` 外都要求 `X-API-Key: <key>` 或 `Authorization: Bearer <key>`；`INSIGHT_REQUIRE_AUTH=1` 表示强制（未配置 key 时业务请求一律 401）。`NEWS_API_KEY` 是**出站**凭证（访问爬虫），与入站认证无关。
 - **错误体**：`/v1/*` 统一返回 `{"code": 0, "msg": "ok", "data": ..., "meta": ...}`（成功）或 `{"code": <非 0 整数>, "msg": "...", "data": null}`（失败，HTTP 状态码保留；422 校验错误额外带 `details`）。`/health`、`/docs`、`/redoc`、`/openapi.json` 不包装。业务码见 README「响应格式与错误码」：40101 未登录、40400 资源不存在（含未匹配路由）、40501 请求方法不允许、40401 文章不存在、40402 清单不存在、40901 冲突、40902 清单不适用、42201 参数校验失败、42301 账号临时锁定、42901 过多、50201 上游不可用、50301 暂不可用。实现位于 `app/wire.py`（`wire.install(app)` 在 `create_app` 末尾注册，位于鉴权中间件外层）。
 - **同步 vs 异步**：`/v1/analyze` 是兼容接口，`limit` 上限 50；长批次用 `POST /v1/jobs`（`limit` 上限 10000）。两者共享 `ANALYZE_LOCK`（跨进程文件锁 `DATA_DIR/.insight.analyze.lock`）：同一时刻只允许一个批次在跑，避免多 worker 并行重复烧 token；job 拿不到锁直接标 `failed`（不排队等待）。
-- **作业队列**：每个 API 进程各有进程内 `ThreadPoolExecutor(max_workers=1)`，作业由提交它的进程执行（没有跨进程轮询）；`ANALYZE_LOCK` 文件锁保证多 worker 下同一时刻只有一个批次真正执行；相同 payload 的未完成 job 复用同一 id；排队（queued + running）超过 `ANALYZE_MAX_PENDING_JOBS`（默认 50）返回 429 `too_many_jobs`；进程启动时把上次遗留的 `queued` 与 `running` job 一并标为 `failed`（进程内执行器重启后无法恢复）。
+- **作业队列**：每个 API 进程各有进程内 `ThreadPoolExecutor(max_workers=1)`，作业由提交它的进程执行（没有跨进程轮询）；`ANALYZE_LOCK` 文件锁保证多 worker 下同一时刻只有一个批次真正执行；相同 payload 的未完成 job 复用同一 id；排队（queued + running）超过 `ANALYZE_MAX_PENDING_JOBS`（默认 50）返回 429 `too_many_jobs`；`submit()` 为每个作业持有 `.insight.job-<id>.lock` 所属权租约直到终态写入，启动时的 stale 回收只有在租约可获取（确认所属进程已退出）时才会把 `queued`/`running` job 标为 `failed`，排队窗口的活作业不会被误标。
 - **`due_before` 语义**：按文章级过滤——先找出 `deadline` 不晚于该日期的文章，再返回这些文章的抽取记录。**未指定 `field` 时只返回 `deadline` 行**（避免同一篇文章的 materials/contact 等行重复返回）；指定 `field` 时返回该字段行，但同样只限截止日期不晚于该日期的文章。
 - **`/health`**：不回显 `news_base_url`，避免未鉴权端点泄漏内网地址。
 - **`category` 与 `tag`**：`category` 是**单选**一级分类，`tag` 是该类白名单内的多标签；两个过滤条件 AND 组合。`category IS NULL` 表示分类功能上线前分析的历史行，`?category=other` 筛不到它们，需要 `analyze --force` 重跑。
@@ -243,7 +247,7 @@ GET /v1/articles、/v1/articles/{id}、/v1/articles/{id}/checklist、/v1/extract
   - 候选集上限 `_CANDIDATE_LIMIT = 2000`（`search_candidates` 的默认值），泛词会被截断，`total` 是**候选集内**命中的行数，不是全库真实命中数；截断前按与 `sort` 一致的真实时刻顺序取（`published_asc` 用 `_TIME_EXPR ASC, article_id ASC` 保留**最早**的 2000 行，其余排序用 `_TIME_EXPR DESC, article_id DESC` 保留**最新**的 2000 行），**这个顺序不是展示顺序**（`search_grouped` 之后会重排），它只决定「哪些行活过截断」—— 没有 `ORDER BY` 时同一查询两次可能截到不同集合，用户会看到结果忽有忽无；`search_grouped` 用 `limit=_CANDIDATE_LIMIT + 1` 多取一行判断「是否还有更多」，`len(rows) > _CANDIDATE_LIMIT` 才记 WARNING（带 terms / tag_ids 数量）并截断 —— 直接比对 `== limit` 会在库里恰好 2000 行（其实全取完了）时误报；
   - SQL 预筛与内存打分跑**同一份归一代码**：`_ensure_norm_func()` 把 `search._norm` 注册成 SQL 函数 `py_norm`（`deterministic=True`，每次查询前注册，幂等），预筛写成 `instr(py_norm(a.title), ?) > 0`，与打分侧是同一个函数。**不能各写一套**：SQLite 的 `lower()` 只折 ASCII（`Ärger` 折完还是 `Ärger`），Python 的 `casefold()` 折成 `ärger`，两层不一致时「用户输入与标题字面完全一致」也会返回空集（200 + 空结果，不报错；真实触发词 ÖBB / Ärzte / Müller / École）。空白同理，搜「gpt 模型」而标题写「GPT模型」；
   - 代价是每行每列每个形态一次 Python 回调，且**成本取决于是否「标题」命中**（本机 min-of-3，规模「候选集打满 2000 行 × 正文 6000 字」，不同机器差 2–3×）：标题命中预筛约 0.05s / 全链路约 0.5s（`OR` 首个条件为真，短路掉 body 的 6000 字归一）；**仅正文**命中约 0.55s / 约 2.0s（标题不含，必须算完 body 才为真，成本与不命中同档，且候选打满时每行都要打分）；全不命中约 0.52s / 约 0.5s（候选为空、不打分）；`body IS NULL` 的历史行约 0.003s（回填前仍能按标题/标签命中）。**只有标题命中才便宜，而用户查的行业词/细分词大多只在正文出现——这是最常见路径，别按 0.05s 估**。纯 SQL `instr`（不命中全扫）约 0.04s，即 `py_norm` 带来一个数量级预筛开销，这是「两侧归一必须同源」的代价。逐行归一 + `score_article` 是另一块大头（仅正文命中且候选打满时约 1.5s）。泛词会打满候选集，**超时按秒级设**（最坏约 2–3s，建议 10s）；若将来候选集需放大到十万级，再考虑 FTS5 或物化归一列；
-  - `search.WS_CHARS` 覆盖 ASCII 控制空白、`\x85`、`\xa0`、`\u2000`–`\u200a`、`\u2028`、`\u2029`、`\u3000`（共 22 个）。从 Word / 网页复制的关键词常带 `\u2002`/`\u2003`/`\u2009`，漏一个就表现为「看起来一样的两个词搜不到」且不报错；
+  - `search.WS_CHARS` 覆盖 ASCII 控制空白、`\x85`、`\xa0`、`\u2000`–`\u200a`、`\u2028`、`\u2029`、`\u3000`、`\u1680`、`\u202f`、`\u205f`（共 25 个）。从 Word / 网页复制的关键词常带 `\u2002`/`\u2003`/`\u2009`，漏一个就表现为「看起来一样的两个词搜不到」且不报错；
   - `q` 必须含至少 1 个非空白字符（`pattern=r"\S"`）：只靠 `min_length` 时 `q=""` 是 422 而 `q=" "` 会走到 200 空 groups，同一件事两种响应码；
 - **正文副本 `analyzed_articles.body`**：检索需要正文里有而标题里没有的词，因此正文随分析结果一起落库。写入用 `COALESCE(NULLIF(excluded.body, ''), body)` —— 只有本次真拿到文本时才覆盖，避免某次详情抖动把历史正文写成 `NULL` 让检索静默丢文章。历史行 `body IS NULL` 用 `python -m app backfill-bodies` 回填（只搬文本、不重跑模型、可重复执行、单篇失败不中断整批）；`body_html` 存清洗后的正文 HTML（`html_sanitize.sanitize_body_html` 白名单），同一条回填命令一并处理，已有一侧不会被空值覆盖；这使库体积约增加一倍多，且随 `RETENTION_DAYS` 一起被删除。
 
@@ -259,7 +263,7 @@ GET /v1/articles、/v1/articles/{id}、/v1/articles/{id}/checklist、/v1/extract
 
 ### 6.0 一级分类 `app/vocab/categories.json`
 
-`project_application` 抽取 schema 的 9 个字段里有三个字段类型容易被误读：`deadline_raw` 是原文表述（不规范日期）、`focus_areas` 是**数组**（专项扶持的行业领域/技术方向，逐项列出）、`funding_amount` 是字符串（含「不超过 500 万元」这类限定语，不转数字）。数组字段在 `/v1/extractions` 里按 JSON 文本返回，消费方需要自行解析。
+五类抽取 schema 的 `category` 与大类 id 一一对应：`project_application`（10 字段）、`industry_policy`（9 字段）、`talent_application`（11 字段）、`enterprise_certification`（12 字段）、`funding_subsidy`（12 字段）。`project_application` 里三个字段类型容易被误读：`deadline_raw` 是原文表述（不规范日期）、`focus_areas` 是**数组**（专项扶持的行业领域/技术方向，逐项列出）、`funding_amount` 是字符串（含「不超过 500 万元」这类限定语，不转数字）。数组字段在 `/v1/extractions` 里按 JSON 文本返回，消费方需要自行解析。
 
 六个大类（**单选**）：`project_application` 项目申报、`industry_policy` 行业政策、`talent_application` 人才申报、`enterprise_certification` 企业资质申报、`funding_subsidy` 资金补贴、`other` 兜底。
 
@@ -278,7 +282,7 @@ GET /v1/articles、/v1/articles/{id}、/v1/articles/{id}/checklist、/v1/extract
 
 `group` 的两层含义：`domain` 是行业维度（金融/科技/农业…），`event`/`policy` 是业务维度（申报/补贴/资质…）。归到 `other` 的文章只保留 `domain` 组，业务标签必须由大类白名单授权。
 
-- `id` 是唯一契约：落库、`/v1/articles?tag=` 过滤、schema 的 `trigger_tags` 都用它，**改名不要改 id**；
+- `id` 是唯一契约：落库、`/v1/articles?tag=` 过滤都用它，**改名不要改 id**；schema 的 `category` 用大类 id，不再依赖标签触发；
 - `keywords` 只在无 LLM 的规则降级时使用；模型看到的是 `id + name + group + keywords` 的完整描述；
 - 几十个标签全部塞进单次 prompt 完全放得下，不需要两阶段召回；词表涨到几百条再考虑粗筛候选；
 - 闭集守卫在 `tagging.py`：模型返回的 `id` 不在词表内直接丢弃并 `LOG.warning`，绝不入库。
@@ -287,19 +291,22 @@ GET /v1/articles、/v1/articles/{id}、/v1/articles/{id}/checklist、/v1/extract
 
 ```json
 {
-  "schema_id": "tender_notice",
-  "name": "招标公告关键线索",
-  "trigger_tags": ["tender"],
+  "schema_id": "industry_policy",
+  "name": "行业政策关键线索",
+  "category": "industry_policy",
+  "trigger_tags": [],
   "fields": [
-    { "name": "tenderer", "type": "string", "description": "招标人" },
-    { "name": "bid_deadline", "type": "date", "description": "投标截止时间" }
+    { "name": "policy_name", "type": "string", "description": "政策名称" },
+    { "name": "document_number", "type": "string", "description": "文号" }
   ]
 }
 ```
 
-- `trigger_tags` 就是路由：标签命中它才会跑这个抽取器，避免对无关新闻付 token；
+- `category` 是主路由：文章先归入唯一大类，再只跑该类的 schema，避免把项目申报模板套到其他类；`trigger_tags` 只保留给不传 category 的旧调用，新 schema 建议留空；
 - 字段 `type` 目前支持 `string` / `date` / `array`（`materials` 这类清单字段输出字符串数组）；
-- `deadline` 的日期归一与区间取右端逻辑在 `extraction.py`，schema 描述里写的「原文为起止区间时取区间结束日期」是行为约定，改代码要同步改描述。
+- `date` 字段默认按截止日期语义归一：原文是「A 至 B」区间时取右端，早于发布日 180 天以上视为跨年并推进一年。例外是生效日期类字段（字段名 `effective_date`，或 schema 里显式写 `"past_ok": true`）：它们允许早于发布日，不推进年份；原文没写年份（「自1月1日起施行」）时采信模型给出的完整日期，但要求它是合法日历日期、模型月日与原文一致且年份与发布日相差不超过一年；原文是相对日期（「自发布之日起30日内」等没有月日可对齐）时一律按发布时间重算，否则退回按原文重算并降级可信度。新增同类字段必须显式加 `past_ok`，否则会自动继承截止日期的跨年启发（`past_ok` 只关闭单日期与「日」省略形式的过去日期保护，区间右端仍按左端年份补齐）；
+- `deadline` 的日期归一与区间取右端逻辑在 `extraction.py`：左端写了完整年月日、右端只写「M月D日」时，右端年份按左端补齐（补出来早于左端就推进一年，`past_ok` 也不例外），不套用基于发布日的 180 天启发；左端没有完整日期时才回退到按发布日推断。schema 描述里写的「原文为起止区间时取区间结束日期」是行为约定，改代码要同步改描述。
+- 延期/延长类表述（「由 A 延长至 B」「截止时间延期至 B」「截止时间调整为 B」）取延长/调整后的 B：`_extension_match()` 按逗号切分分句匹配 `_EXTENSION_RE`（动词只收明确词形：延长/延期/延迟/推迟/顺延/延后/延至/延到 + 可选至/到/为，调整/变更 + 至/到/为，或改为/改至/改到；「整改到」「拖延至」「修改至」「更改至」不算），返回 `_Extension(source=A, target=B, raw)`；匹配分句本身没写 A 时取前文带「截止」语义分句里最后一个日期作为 A；B 缺年份时交给 `_resolve_range_end(A, B, base)` 按 A 的年份补齐（补出来早于 A 就推进一年，支持「M月底」）。LLM 路径在 `_pick_range()`（返回 `(A, B)`）与 `normalize_deadline()` 最前面处理，规则引擎在 `extract_with_rules()` 里优先于区间分支（B 解析失败时不回退到第一个日期分支）。采信条件：延长分句自带「截止」语义（`_EXTENSION_HINT_RE`，刻意不含「截至」）；或前文（可跨句、可跨「现/经研究决定」等无日期分句）出现过「截止」语义且本分句不含「活动词 + 时间/延期动词」组合（评审/培训/会议/发放/实施等 + 时间/日期/期限/延期等，`_OTHER_ACTIVITY_RE`；材料名「实施方案」不算换题）；跨句只在下一句以延续词（现/经/决定/延期/延长/调整等，`_CONTINUATION_RE`）开头时继承前句语境，「截止时间为 A。发放时间延期至 B」这类另起话题的句子不继承；整段文本完全没有「截止」语义时，本分句不含其他活动词也采信。`SYSTEM_PROMPT` 规则 6 同步写明延期类表述取 B。
 
 ### 6.3 加分类 / 加标签 / 加 schema 的标准流程
 
@@ -434,7 +441,7 @@ docker compose run --rm insight python -m app <子命令> [args]
 | 子命令 | 说明 |
 | --- | --- |
 | `analyze --limit 10 [--force] [--concurrency 100]` | 跑一批分析；结束后自动执行一次 prune（失败只记日志） |
-| `prune [--days 90] [--dry-run] [--vacuum]` | 删除超过保留期的分析结果；先 dry-run 看数量 |
+| `prune [--days 90] [--dry-run] [--vacuum]` | 删除超过保留期的分析结果；先 dry-run 看数量（只读打开现有库，不跑 init_db 迁移；缺表旧库提示先 init） |
 | `init` | 只建库建表 |
 | `backfill-bodies [--limit 500] [--batch 50]` | 给历史行补 `analyzed_articles.body` 与 `body_html`：逐篇调上游 detail 取 `raw_content or content` 与 `body_html`，只 UPDATE 两列且不覆盖已有值，不重跑模型、不改 `analyzed_at`；可重复执行（只挑任一侧为空的行），单篇失败不中断整批，打印 `{"filled","html_filled","failed","skipped","remaining"}`；`demo` 模式直接拒绝（不许碰网络）；候选与分批都按「最新优先 + `article_id` 兜底」取，因此死链不会永久占住小 `--limit` 窗口；每批先取回全部正文再开写事务，网络请求期间不持有未提交事务 |
 | `backfill-industries [--limit 500] [--workers N]` | 给历史行补受控行业：只写 `industry`/`industry_confidence`/`industry_engine`，不重跑标签/抽取/清单；可重复执行（只挑 `industry` 为空的行），打印 `{"scanned","analyzed","skipped","errors","remaining","engines"}` |
@@ -491,7 +498,7 @@ docker compose run --rm insight python -m app prune --vacuum
 
 ## 10. 测试策略
 
-### 10.1 现有测试资产（`tests/`，23 个文件）
+### 10.1 现有测试资产（`tests/`，26 个文件）
 
 | 文件 | 覆盖 |
 | --- | --- |
@@ -499,15 +506,16 @@ docker compose run --rm insight python -m app prune --vacuum
 | `test_wire.py` | 统一响应信封：成功 `{code,msg,data}`、分页 `meta` 保留、401 业务码、422 `details`、404/409 业务码区分、`/health` 与 `/docs` 不包装、OpenAPI 信封/data schema/422 ApiError、ApiError 无 nullable、全部 /v1 操作的统一错误 schema、自定义 4xx 描述与 schema 保留 |
 | `test_accounts_api.py` | 账号与会话：登录成功/失败、Bearer 会话、改密、管理员用户/站点 CRUD、重置密码、操作日志、管理员自保护（不能禁用/降级自己） |
 | `test_notifications.py` | 项目申报公告生成通知、未读/单条已读/全部已读、`--force` 重分析不重复通知、404 |
-| `test_categories.py` | 分类词表自洽（末位 other、other.tags 为空、引用标签都存在、新增业务标签必须被某类引用）、词表外大类回落兜底且 conf=0、非 dict payload 回落、置信度夹取、并列按声明顺序、缺 `categories.json` 退回单级、类内打标白名单交集、兜底类只留 `domain` 组、分类 UPSERT 保留式写入、降级重跑保留分类但标签退回全词表、老库迁移补列与索引幂等、规则引擎用原始分比较（高分先命中不被低分翻盘）、词表缺兜底类时告警 |
+| `test_categories.py` | 分类词表自洽（末位 other、other.tags 为空、引用标签都存在、新增业务标签必须被某类引用）、词表外大类回落兜底且 conf=0、非 dict payload 回落、置信度夹取、并列按声明顺序、缺 `categories.json` 退回单级、类内打标白名单交集、兜底类只留 `domain` 组、分类 UPSERT 保留式写入、降级重跑保留分类但标签退回全词表、降级重跑抽取路由沿用库中保留类别、老库迁移补列与索引幂等、规则引擎用原始分比较（高分先命中不被低分翻盘）、词表缺兜底类时告警 |
 | `test_tagging.py` | 词表外标签丢弃、去重、max_tags 截断、规则引擎多标签 |
-| `test_extraction_rules.py` | 日期区间取右端、裸开始日期不当截止、中文两位数、闰日、规则引擎不标 verified |
-| `test_extraction_llm_range.py` | 13 个区间用例：右端仅「日」、跨年、多区间取最后、截止前缀优先、电话/时钟不误判、跨逗号不误取评审区间 |
+| `test_extraction_rules.py` | 日期区间取右端、裸开始日期不当截止、带 HH:MM 的截止日期取结束日、中文两位数、闰日、规则引擎不标 verified；延期类 9 例（规则引擎取延长日、`normalize_deadline` 延期句式、`_pick_range` 取延长日、评审延长不顶替截止、右端缺年份跨年、跨句/跨填充分句、纯活动文本不算截止、「整改到/拖延至/修改至/更改至/截至+会议」不误判、另起话题句不继承截止语境、冒号/括号/月底变体、「延迟」同义词与跨分句取前句日期补年份） |
+| `test_extraction_categories.py` | 五类 schema 与 category 一一对应且字段非空；category 精确路由不被共享 tag 串类；无 category 保留旧标签路由；行业政策规则不造 deadline；人才规则抽截止/金额/联系方式 |
+| `test_extraction_llm_range.py` | 20 个区间用例：右端仅「日」、跨年、多区间取最后、截止前缀优先、电话/时钟不误判、跨逗号不误取评审区间；延期类 7 例（模型取起始日被改取延长日并降级、模型取对延长日保持高置信、只摘出「延长至 B」片段、逗号后「现延长至 B」、右端缺年份按左端跨年补齐、跨句「现延长至 B」、评审时间延长不顶替截止日） |
 | `test_deadline.py` | 绝对日期、相对发布日期、无基准不猜测、月日跨年、月底、未知文本 |
 | `test_checklist.py` | 规则顺序、缺字段跳过、verified 传递、列表扁平化、上限保留截止项、LLM 丢弃不可定位/编造事实/过短依据、数字子序列误判、引擎降级、缺清单补生成、JSON 损坏 |
 | `test_pipeline.py` | demo 端到端、重跑跳过、`field` 与 `due_before` 正交、空正文不入库、单篇失败不拖垮、失败提交只记已提交数、auto 回退原因写入 runs |
 | `test_concurrency.py` | 并发批次全部分析、小批量仍全部提交、`commit=False` 真正延迟提交 |
-| `test_jobs_prune.py` | job 执行与结果、队列上限 429、锁占用快速失败、stale job 标记与复用、prune 各表 dry-run/真删、保留 0 天 |
+| `test_jobs_prune.py` | job 执行与结果、队列上限 429、锁占用快速失败、stale job 标记与复用、job 持锁至终态写入、prune 各表 dry-run/真删、dry-run 只读不迁移、缺表旧库预览安全、多 app 锁路径独立、保留 0 天 |
 | `test_llm.py` | 429 重试成功、非对象 JSON 重试、401 不重试 |
 | `test_news_client.py` | `published_desc`、page_size 不超过上游 100、live 报错、auto 回退记录原因、分页、坏 `total_pages`、坏 `content_length`、详情异常不崩、4xx 不回退、去重、详情覆盖顺序 |
 | `test_search.py` | 检索层纯逻辑（`:memory:` 直插数据）：候选截断前按最新定序且保留最新 N 行、`published_at` 为空时按 `analyzed_at` 参与定序、短语映射闭集标签、子片段权重低于整词、空查询、未知词回落字面检索、标签命中压过纯正文命中、分数有界 `[0,1]`、无信号被过滤、按类分组且类内降序、未知词空 groups、正文命中不跨类复制、`per_category` 截断但 `count` 报全量、`categories` 过滤、默认不返回 body 且按需返回、`matched_tags`/`terms` 可排障、非 ASCII 大小写（Ärger/ÖBB/MÜLLER）不敏感、`\u2003`/`\u2009`/`\u2028` 等窄空格被折掉、同一处文本只计一次（含重叠出现）、`matched_terms` 不含被长形态吃掉的形态、高频短词记账不退化成 O(n²)、候选集截断只在真丢行时告警 |
@@ -518,7 +526,7 @@ docker compose run --rm insight python -m app prune --vacuum
 | `test_relevance.py` | 文章级语义相关性：规则分有界且项目申报类高于 other、LLM 独立一次调用并按 `relevance_body_chars` 截断正文、LLMError 降级规则、`_parse_llm_score` 的 0–100 映射/布尔拒绝/原因截断 |
 | `test_backfill_relevance.py` | `backfill-relevance`：已有分不覆盖、缺失分补规则引擎、`remaining` 归零、二次运行 scanned=0、负数 limit 拒绝 |
 
-基线：宿主机全量 `pytest` **355 passed, 1 warning**（StarletteDeprecationWarning）；只挂 `tests/`（不挂 `tools/`）时相应减少。
+基线：宿主机全量 `pytest` **364 passed, 1 warning**（StarletteDeprecationWarning）；只挂 `tests/`（不挂 `tools/`）时相应减少。
 
 **宿主机跑 pytest 前必须清代理变量**：本机 `NO_PROXY` 形如 `localhost,...,[::1]` 会被 httpx 当成 mounts 模式解析，在 `httpx.Client` 构造处抛 `InvalidURL: invalid literal for int() with base 10: ':1]'`，表现为 19 个与代码无关的失败。`$env:X=''` 清不掉（PowerShell 空串赋值等于删除，子进程仍继承），要显式删除：
 
@@ -568,8 +576,8 @@ docker compose up -d --force-recreate && curl -f http://127.0.0.1:8020/health
 1. **先分大类，再在类内闭集打标。** 一级分类把标签空间切成互不重叠的几块：模型先选唯一一类，第二级只能看到该类允许的标签（`categories.json` 的 `tags` 白名单）。好处是跨类污染从提示词层面就消失了（人才通知看不到资金补贴标签），代价是类别边界要人工维护；归到兜底类 `other` 的文章跳过第二次模型调用，只用规则引擎保住 `group=domain` 的行业标签，避免「不属于 5 大类」等于「一无所知」。
 2. **闭集打标，标签外一律丢弃。** 放任模型自造标签，会把 `Artificial Intelligence` 和 `AI` 变成两个标签——这是 [karakeep](https://github.com/karakeep-app/karakeep) issue #111 记录的原始问题，#529 的解法是「只允许使用用户已建的标签」。本项目在 `tagging.py` 做了同样的守卫。标签集合与「标签→schema 路由」借鉴 [autolabel](https://github.com/refuel-ai/autolabel) 的闭集思路。
 3. **打标与抽取分离。** 打标输出空间闭合（必须 `in` 词表），抽取输出空间固定（必须 schema 内字段）；打标漏标只是少一条线索，抽取编造会污染下游。因此两者不同 prompt、不同校验。
-4. **相对时间以发布时间为基准。** 「自发布之日起30日内」「本月底」若用抓取时间换算会随重跑漂移；抽取提示词显式传入 `published_at_utc`（缺失回退 `published_at`），`normalize_deadline()` 按此推算。
-5. **缺失字段返回 null，值要能在原文定位。** `_locate()` 做空白无关子串校验；定位不到保留但标 `verified=false`，供人工复核。模型给出的日期用原文重算，对不上就降级。规则引擎产出恒为 `verified=false` —— 正则只证明文本出现过，不证明语义正确（例如「报名时间3月1日至3月20日，评审时间4月1日至4月10日」里哪个才是截止，只有语义能判断）。
+4. **相对时间以发布时间为基准。** 「自发布之日起30日内」「本月底」若用抓取时间换算会随重跑漂移；相对日期按站点墙钟 `published_at` 的日期推算（缺失回退 `published_at_utc`，否则东八区凌晨文章会差一天），`published_at_utc` 仍用于排序/语义评分。
+5. **缺失字段返回 null，值要能在原文定位。** `_locate()` 做空白无关子串校验；定位不到保留但标 `verified=false`，供人工复核。模型给出的日期用原文重算，对不上就降级；生效日期是例外——原文没写年份时按发布年补齐会把它错推到次年，所以采信模型给出的完整日期，但先校验日历合法性、模型月日与原文一致与年份窗口（离发布日不超过一年）；相对日期（无月日可对齐）一律按发布时间重算，编错年份或月日的幻觉值仍走重算降级。规则引擎产出恒为 `verified=false` —— 正则只证明文本出现过，不证明语义正确（例如「报名时间3月1日至3月20日，评审时间4月1日至4月10日」里哪个才是截止，只有语义能判断）。
 6. **结果独立成库。** 见 §1 对照表：SQLite 单写 + 许可证隔离 + 失败隔离。
 7. **清单是派生视图，不是新事实。** 清单项要么引用已抽取事实（`basis="excerpt"`：原文片段必须能在正文定位，且 `text` 里的日期/金额/电话等事实 token 必须被该片段支持），要么显式标 `suggested`（盖章、留存回执这类流程建议，禁止出现任何数字）。规则生成的项沿用抽取行的 `verified`，不冒充已核验事实。清单单独存 `article_checklists`，重新生成不重写标签/抽取表。
 8. **单篇失败不拖垮批次，但「没拿到正文」不算成功。** 见 §4 并发模型的第 4、5 条。
@@ -633,7 +641,7 @@ docker compose up -d --force-recreate && curl -f http://127.0.0.1:8020/health
 - `tags_for_category(categories, tags, category_id) -> list[TagDef]`：该类白名单与全量词表的交集，空列表表示该类不打二级标签；
 - `tags_for_unclassified(tags) -> list[TagDef]`：兜底类专用，只保留 `OTHER_RULE_GROUPS = {"domain"}` 的行业标签；
 - `tag_article(settings, llm, tags, title, body) -> tuple[list[TagHit], str]`：engine 为 `llm` 或 `rules`；**传入的 `tags` 必须是已按大类收窄的范围**，不要把全量词表直接传进来；
-- `extract_article(settings, llm, schemas, hits, title, body, *, published_at_utc: str | None, published_at: str | None) -> list[ExtractionResult]`：未命中 `trigger_tags` 返回空列表；
+- `extract_article(settings, llm, schemas, hits, title, body, *, published_at_utc: str | None, published_at: str | None, category: str = "") -> list[ExtractionResult]`：category 非空时只跑该大类的 schema，不跨类套模板；category 为空时退回旧的 `trigger_tags` 路由；
 - `build_checklist(llm, title, body, fields, *, raw_texts=None, verified=None, body_chars=6000) -> ChecklistResult`；
 - `analyze_batch(settings, *, limit: int, force: bool = False, concurrency: int | None = None) -> dict`：返回 `{run_id, mode, scanned, analyzed, skipped, errors, tag_engines, llm_enabled}`；批次开始时读一次 `load_categories()`，整个批次共用同一份分类词表；
 - `db.save_analysis(..., commit: bool = True)` / `db.save_checklist(..., commit: bool = True)`：`commit=False` 由调用方统一提交，且必须处于同一事务；

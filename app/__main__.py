@@ -11,6 +11,7 @@ from app import db
 from app.backfill import BackfillUsageError, backfill_bodies
 from app.backfill_industries import backfill_industries
 from app.backfill_relevance import backfill_relevance
+from app.jobs import ANALYZE_LOCK
 from app.pipeline import analyze_batch
 from app.prune import prune
 from app.settings import load_settings
@@ -49,6 +50,7 @@ def main() -> int:
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     settings = load_settings()
+    ANALYZE_LOCK.bind_data_dir(settings.data_dir)
 
     if args.cmd == "init":
         settings.data_dir.mkdir(parents=True, exist_ok=True)
@@ -89,11 +91,33 @@ def main() -> int:
         print(json.dumps(result, ensure_ascii=False))
         return 0
 
-    settings.data_dir.mkdir(parents=True, exist_ok=True)
-    db.init_db(settings.db_path)
-    result = analyze_batch(
-        settings, limit=args.limit, force=args.force, concurrency=args.concurrency
-    )
+    if not ANALYZE_LOCK.acquire(blocking=False):
+        print(
+            json.dumps({"error": "已有分析任务在运行，请稍后再试"}, ensure_ascii=False),
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        settings.data_dir.mkdir(parents=True, exist_ok=True)
+        db.init_db(settings.db_path)
+        # We hold ANALYZE_LOCK, so no other process is running a batch.  An API
+        # worker started while a CLI held the lock skips stale-job recovery;
+        # once the lock is ours, perform it here so interrupted jobs do not
+        # linger as queued forever.
+        conn = db.connect(settings.db_path)
+        try:
+            stale = db.mark_stale_jobs_failed(conn, data_dir=settings.data_dir)
+            if stale:
+                logging.getLogger("news_insight.main").warning(
+                    "CLI 标记 %d 个中断的旧分析任务为 failed", stale
+                )
+        finally:
+            conn.close()
+        result = analyze_batch(
+            settings, limit=args.limit, force=args.force, concurrency=args.concurrency
+        )
+    finally:
+        ANALYZE_LOCK.release()
     # CLI 定时批处理也要执行保留期清理，否则只有 API/job 路径会删旧数据。
     try:
         prune(settings)

@@ -143,11 +143,26 @@ def test_create_notification_is_idempotent_and_keeps_first_read_time(tmp_path):
 
 
 def test_project_notice_ignores_zero_confidence_tag():
+    # 旧式无分类（category 为空）的兜底才会看标签。
     result = _AnalysisResult(
         article=None,
-        category="other",
+        category="",
         hits=[SimpleNamespace(tag_id="project_application", confidence=0.0)],
     )
     assert not _is_project_notice(result)
     result.hits[0].confidence = 0.6
     assert _is_project_notice(result)
+
+
+def test_project_notice_uses_category_for_routed_results():
+    talent = _AnalysisResult(
+        article=None,
+        category="talent_application",
+        hits=[SimpleNamespace(tag_id="project_application", confidence=0.9)],
+    )
+    assert not _is_project_notice(talent)
+
+
+def test_project_notice_still_warns_for_project_category():
+    project = _AnalysisResult(article=None, category="project_application", hits=[])
+    assert _is_project_notice(project)

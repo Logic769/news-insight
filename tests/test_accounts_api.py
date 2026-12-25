@@ -70,15 +70,18 @@ def test_login_locks_after_five_failures_and_rejects_correct_password(client):
         resp = _login(client, "alice", "wrong")
         assert resp.status_code == 401
         messages.append(resp.json()["msg"])
-    assert "还可尝试 4 次" in messages[0]
-    assert "还可尝试 1 次" in messages[-1]
+    # 不泄露剩余次数，未知用户和已存在用户的失败文案必须一致
+    assert messages == ["用户名或密码错误"] * 4
 
-    locked = _login(client, "alice", "wrong")
-    assert locked.status_code == 423
-    assert "锁定 15 分钟" in locked.json()["msg"]
+    # 第 5 次失败仍返回统一的 401，不向未认证方泄露锁定状态
+    fifth = _login(client, "alice", "wrong")
+    assert fifth.status_code == 401
+    assert fifth.json()["msg"] == "用户名或密码错误"
 
-    # 锁定期内即使密码正确也不放行
-    assert _login(client, "alice").status_code == 423
+    # 锁定期内即使密码正确也不放行，且仍返回统一的 401（不泄露账号是否存在/锁定）
+    locked = _login(client, "alice")
+    assert locked.status_code == 401
+    assert locked.json()["msg"] == "用户名或密码错误"
 
 
 def test_login_me_logout_and_unknown_user(client):
@@ -205,7 +208,9 @@ def test_admin_user_management_and_role_guard(client):
         f"/v1/admin/users/{newbie_id}", json={"status": "disabled"}, headers=admin_headers
     )
     assert disabled.status_code == 200
-    assert _login(client, "newbie", temp).status_code == 403
+    # 禁用账号与不存在账号返回同一状态码/文案，避免账号枚举
+    assert _login(client, "newbie", temp).status_code == 401
+    assert _login(client, "newbie", temp).json()["msg"] == "用户名或密码错误"
 
     reset = client.post(
         f"/v1/admin/users/{newbie_id}/reset-password", headers=admin_headers

@@ -39,8 +39,9 @@ MIN_SOURCE_CHARS = 8
 _FACT_TOKEN_RE = re.compile(
     r"\d{4}\s*[-/年]\s*\d{1,2}(?:\s*[-/月]\s*\d{1,2}\s*日?)?"
     r"|\d{1,2}\s*月\s*\d{1,2}\s*日"
-    r"|\d+(?:\.\d+)?\s*万?元"
-    r"|\d{3,4}-\d{6,8}"
+    r"|\d+(?:\.\d+)?\s*[万亿千百]*元"
+    r"|\d{3,4}[- ]?\d{6,8}"
+    r"|1[3-9]\d{9}"
     r"|\d+(?:\.\d+)?%"
     r"|\d{1,2}:\d{2}"
 )
@@ -101,9 +102,30 @@ def _digit_signature(text: str) -> str:
     return "|".join(str(int(d)) for d in re.findall(r"\d+", text))
 
 
+# 两侧数字边界：长编号「0571588829991」不能被截成 12 位当成电话，真实电话
+# 后面跟「分机123」仍能命中（分机前不是数字）。
+_PHONE_TOKEN_RE = re.compile(r"(?<!\d)(?:1[3-9]\d{9}|\d{3,4}[- ]?\d{6,8})(?!\d)")
+
+
 def _token_supported(token: str, evidence: str) -> bool:
-    if token in evidence:
+    # Phone numbers compare digit runs so "010-58882999" and "01058882999"
+    # match, without letting a date's separator style pass by accident.
+    # 逐个候选号码比较：把整段证据的数字拼起来会把「分机123」或相邻编号
+    # 拼进电话号码（漏判），也会把两个独立编号拼成号码（误判）。
+    if re.fullmatch(r"(?:1[3-9]\d{9}|\d{3,4}[- ]?\d{6,8})", token):
+        digits = re.sub(r"\D", "", token)
+        return any(
+            re.sub(r"\D", "", candidate) == digits
+            for candidate in _PHONE_TOKEN_RE.findall(evidence)
+        )
+    # Numeric boundary, not a plain substring: "2026-4-2" must not be backed
+    # by "2026-4-20" and "500元" must not be backed by "1500元".  A unit may
+    # be followed by ASCII context ("500万元B类") so only digits bound it.
+    if re.search(rf"(?<!\d){re.escape(token)}(?!\d)", evidence):
         return True
+    if "元" in token or "%" in token:
+        # Unit-bearing amounts must still match exactly (ignoring whitespace).
+        return False
     sig = _digit_signature(token)
     if not sig:
         return False

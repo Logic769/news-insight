@@ -35,7 +35,9 @@ _W_SEMANTIC = 0.20
 
 # Profile-aware blend.  Content quality still anchors the score so a stale
 # article cannot win only because it shares an industry.
-_P_CONTENT = 0.25
+# _P_* sum to exactly 1.0 (was 1.10, which clamped many strong matches to 1.0
+# and made them tie by article_id).
+_P_CONTENT = 0.15
 _P_INDUSTRY = 0.25
 _P_TAG = 0.15
 _P_CATEGORY = 0.10
@@ -434,6 +436,14 @@ def upcoming_deadlines(
 ) -> list[dict[str, Any]]:
     """Project-application deadlines in the near future, soonest first."""
     return _future_deadline_items(conn, today=today)[: max(1, min(limit, 50))]
+
+
+def upcoming_deadlines_with_total(
+    conn: Any, *, limit: int = 5, today: dt.date | None = None
+) -> tuple[list[dict[str, Any]], int]:
+    """One scan for both the page and meta.total (was two full scans per request)."""
+    items = _future_deadline_items(conn, today=today)
+    return items[: max(1, min(limit, 50))], len(items)
 
 
 def count_upcoming_deadlines(conn: Any, *, today: dt.date | None = None) -> int:

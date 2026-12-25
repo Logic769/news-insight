@@ -237,3 +237,116 @@ def test_deadline_hint_blocks_unrelated_application_range():
     from app.extraction import _pick_range
 
     assert _pick_range("截止时间另行通知，申报时间2026年3月1日至3月5日") is None
+
+
+# ---- 延期/延长类公告：由 A 延长至 B，截止日取延长后的 B ----------------------
+
+_EXT_RAW = "课题申报截止时间将由2026年12月20日（24:00）延长至2027年1月8日（17:00）"
+
+
+def test_llm_extension_takes_extended_date_when_model_picks_original():
+    """实测缺陷复现：模型把延期公告的起始日期 A 当成截止日，代码必须改取 B。"""
+    llm = _StubLLM(
+        {"deadline": {"value": "2026-12-20", "raw_text": _EXT_RAW, "confidence": 0.9}}
+    )
+    result = extract_with_llm(
+        llm,
+        _schema(),
+        title="关于申报截止日期延期的通知",
+        body="现将有关事项通知如下：" + _EXT_RAW + "。逾期不予受理。",
+        base=dt.date(2026, 12, 18),
+        body_chars=6000,
+    )
+    values = {f.name: f for f in result.fields}
+    assert values["deadline"].value == "2027-01-08"
+    # 代码改写了模型给的值：降级为待人工确认
+    assert values["deadline"].confidence == 0.5
+    assert values["deadline"].verified is False
+
+
+def test_llm_extension_keeps_model_value_when_model_picks_extended():
+    llm = _StubLLM(
+        {"deadline": {"value": "2027-01-08", "raw_text": _EXT_RAW, "confidence": 0.9}}
+    )
+    result = extract_with_llm(
+        llm,
+        _schema(),
+        title="延期通知",
+        body=_EXT_RAW + "。",
+        base=dt.date(2026, 12, 18),
+        body_chars=6000,
+    )
+    values = {f.name: f for f in result.fields}
+    assert values["deadline"].value == "2027-01-08"
+    assert values["deadline"].confidence == 0.9
+    assert values["deadline"].verified is True
+
+
+def test_llm_extension_raw_text_only_phrase():
+    """模型只摘出「延长至 B」片段（实测 deadline_raw 的写法）也要取 B。"""
+    raw = "延长至2027年1月8日（17:00）"
+    llm = _StubLLM(
+        {"deadline": {"value": "2026-12-20", "raw_text": raw, "confidence": 0.9}}
+    )
+    result = extract_with_llm(
+        llm,
+        _schema(),
+        title="延期通知",
+        body=_EXT_RAW + "。",
+        base=dt.date(2026, 12, 18),
+        body_chars=6000,
+    )
+    values = {f.name: f for f in result.fields}
+    assert values["deadline"].value == "2027-01-08"
+
+
+def test_llm_extension_after_comma_uses_new_deadline():
+    raw = "原定截止时间为2026年12月20日，现延长至2027年1月8日"
+    llm = _StubLLM(
+        {"deadline": {"value": "2026-12-20", "raw_text": raw, "confidence": 0.9}}
+    )
+    result = extract_with_llm(
+        llm, _schema(), "延期通知", raw + "。", base=dt.date(2026, 12, 18), body_chars=6000
+    )
+    values = {f.name: f for f in result.fields}
+    assert values["deadline"].value == "2027-01-08"
+
+
+def test_llm_extension_yearless_right_end_uses_left_year():
+    """模型正确给出跨年后的日期时，代码不能按 base 年份把它改错。"""
+    raw = "截止时间由2026年12月20日延长至1月8日"
+    llm = _StubLLM(
+        {"deadline": {"value": "2027-01-08", "raw_text": raw, "confidence": 0.9}}
+    )
+    result = extract_with_llm(
+        llm, _schema(), "延期通知", raw + "。", base=dt.date(2026, 3, 1), body_chars=6000
+    )
+    values = {f.name: f for f in result.fields}
+    assert values["deadline"].value == "2027-01-08"
+
+
+def test_llm_extension_across_sentence_takes_extended_date():
+    raw = "原定截止时间为2026年12月20日。现延长至2027年1月8日"
+    llm = _StubLLM(
+        {"deadline": {"value": "2026-12-20", "raw_text": raw, "confidence": 0.9}}
+    )
+    result = extract_with_llm(
+        llm, _schema(), "延期通知", raw + "。", base=dt.date(2026, 12, 18), body_chars=6000
+    )
+    values = {f.name: f for f in result.fields}
+    assert values["deadline"].value == "2027-01-08"
+    assert values["deadline"].confidence == 0.5
+
+
+def test_llm_extension_does_not_steal_deadline_for_review_activity():
+    """评审时间延长不是截止延长：截止日仍取原文的截止日期，不能被延长分支带走。"""
+    raw = "原定截止时间为2026年12月20日，评审时间延长至2027年1月8日"
+    llm = _StubLLM(
+        {"deadline": {"value": "2027-01-08", "raw_text": raw, "confidence": 0.9}}
+    )
+    result = extract_with_llm(
+        llm, _schema(), "通知", raw + "。", base=dt.date(2026, 12, 1), body_chars=6000
+    )
+    values = {f.name: f for f in result.fields}
+    assert values["deadline"].value == "2026-12-20"
+    assert values["deadline"].verified is False

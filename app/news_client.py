@@ -67,6 +67,8 @@ class NewsArticle:
     body_html: str | None = None
     # False = 详情接口没拿到（正文为空不代表文章没正文），调用方不应据此定档
     body_ok: bool = True
+    # 库中已保存的大类（categories.json 缺失的降级重跑时沿用，不来自上游）
+    stored_category: str = ""
 
     @property
     def body(self) -> str:
@@ -146,10 +148,10 @@ class NewsClient:
             raise UpstreamError(f"新闻 API 返回非 JSON: {exc}") from exc
 
     def _live_detail(self, article_id: str) -> dict[str, Any]:
-        url = f"{self.settings.news_base_url}/v1/articles/{article_id}"
+        url = f"{self.settings.news_base_url}/v1/articles/{quote(str(article_id), safe='')}"
         try:
             resp = self._client().get(url, headers=self._headers())
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise UpstreamError(f"获取文章详情失败 {article_id}: {exc}") from exc
         if resp.status_code >= 400:
             raise UpstreamError(
@@ -228,6 +230,8 @@ class NewsClient:
     def _admin_call(
         self, method: str, path: str, payload: dict[str, Any] | None = None
     ) -> Any:
+        if self.settings.news_source_mode == "demo":
+            raise UpstreamError("NEWS_SOURCE_MODE=demo 不访问网络", fallbackable=False)
         url = f"{self.settings.news_base_url}{path}"
         try:
             resp = self._client().request(

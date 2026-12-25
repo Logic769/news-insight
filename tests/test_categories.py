@@ -397,3 +397,38 @@ def test_single_stage_rerun_keeps_category_but_widens_tags(tmp_path):
         )} == {"ipo"}, "标签被整体替换成全词表结果（已知取舍）"
     finally:
         conn.close()
+
+
+def test_degraded_rerun_routes_extraction_with_stored_category(tmp_path):
+    """categories.json 缺失的降级重跑：抽取路由沿用库中保留的类别。
+
+    否则本次没有分类，抽取会退回标签路由，可能写入与保留类别不一致的抽取事实。
+    """
+    from types import SimpleNamespace
+
+    from app import pipeline
+    from app.extraction import load_schemas
+    from app.settings import load_settings
+    from app.tagging import load_vocab
+
+    settings = load_settings()
+    _, tags = load_vocab(settings.vocab_dir)
+    schemas = load_schemas(settings.vocab_dir / "schemas")
+    llm = SimpleNamespace(available=False)
+    body = "支持光伏产业发展。" * 10
+    art = SimpleNamespace(
+        id="x1", title="关于支持光伏产业发展的通知", body=body,
+        published_at_utc=None, published_at=None, body_ok=True,
+        stored_category="industry_policy",
+    )
+    result = pipeline._analyze_one(settings, llm, tags, schemas, art, (), ())
+    assert result.category == "industry_policy"
+    assert [r.schema_id for r in result.results] == ["industry_policy"]
+
+    # 没有历史类别时维持原行为：不分类、抽取不走标签路由以外的类
+    plain = SimpleNamespace(
+        id="x2", title="关于支持光伏产业发展的通知", body=body,
+        published_at_utc=None, published_at=None, body_ok=True,
+    )
+    result_plain = pipeline._analyze_one(settings, llm, tags, schemas, plain, (), ())
+    assert result_plain.category == ""

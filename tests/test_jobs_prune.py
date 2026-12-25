@@ -250,3 +250,234 @@ def test_prune_skips_quietly_on_readonly_database(settings):
 def test_retention_zero_means_keep_forever(settings):
     result = prune(settings, days=0)
     assert result["skipped"] is True
+
+
+def test_prune_dry_run_does_not_migrate_or_write(settings):
+    """预览只读：不跑 init_db 迁移、不写库，也不改变 user_version 与已有归一列。"""
+    db.init_db(settings.db_path)
+    conn = db.connect(settings.db_path)
+    try:
+        conn.execute(
+            "INSERT INTO analyzed_articles (article_id, source, url, title, analyzed_at)"
+            " VALUES ('old1', 's', 'u', 't', '2000-01-01 00:00:00')"
+        )
+        conn.execute("PRAGMA user_version = 1")
+        conn.commit()
+    finally:
+        conn.close()
+    before = settings.db_path.read_bytes()
+    dry = prune(settings, days=90, dry_run=True)
+    assert dry["deleted"]["analyzed_articles"] == 1
+    assert settings.db_path.read_bytes() == before
+    conn = db.connect(settings.db_path)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM analyzed_articles").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_job_keeps_analyze_lock_until_status_is_written(settings, monkeypatch):
+    """释放锁与写 succeeded 之间不能让 CLI/新进程把仍在收尾的作业标成 failed。"""
+    from app import jobs as jobs_mod
+
+    db.init_db(settings.db_path)
+    manager = JobManager(settings)
+    lock_state: dict[str, bool] = {}
+
+    def fake_batch(settings_, limit, force, concurrency):
+        return {"analyzed": 0}
+
+    original_update = db.update_analysis_job
+
+    def spying_update(conn, job_id, **kwargs):
+        if kwargs.get("status") == "succeeded":
+            # 写终态时锁必须仍被持有：另一个进程此时拿不到锁，不会误标 stale。
+            lock_state["held"] = not ANALYZE_LOCK.acquire(blocking=False)
+        return original_update(conn, job_id, **kwargs)
+
+    monkeypatch.setattr(jobs_mod, "analyze_batch", fake_batch)
+    monkeypatch.setattr(db, "update_analysis_job", spying_update)
+    try:
+        job = manager.submit(limit=1, force=False)
+        deadline = time.time() + 10
+        current = None
+        while time.time() < deadline:
+            conn = db.connect(settings.db_path)
+            try:
+                current = db.get_analysis_job(conn, job["id"])
+            finally:
+                conn.close()
+            if current and current["status"] in ("succeeded", "failed"):
+                break
+            time.sleep(0.05)
+        assert current is not None and current["status"] == "succeeded", current
+        assert lock_state.get("held") is True
+    finally:
+        manager.shutdown()
+
+
+def _pause_executor(manager, monkeypatch):
+    """把 submit() 已入队、尚未派发的作业钉在原地，供确定性并发测试摆布时序。"""
+    pending = []
+
+    class _PausedFuture:
+        def add_done_callback(self, callback):
+            return None
+
+    def _submit(fn, *args):
+        pending.append((fn, args))
+        return _PausedFuture()
+
+    monkeypatch.setattr(manager._executor, "submit", _submit)
+    return pending
+
+
+def test_queued_job_lease_blocks_stale_recovery_then_lock_acquired_after_release(
+    settings, monkeypatch
+):
+    """排队中的作业仍是活作业：stale 回收不能误标；锁空闲后执行器应照常成功。"""
+    from app import jobs as jobs_mod
+
+    db.init_db(settings.db_path)
+    manager = JobManager(settings)
+    pending = _pause_executor(manager, monkeypatch)
+    monkeypatch.setattr(jobs_mod, "analyze_batch", lambda *a, **k: {"analyzed": 0})
+    try:
+        job = manager.submit(limit=1, force=False)
+        conn = db.connect(settings.db_path)
+        try:
+            assert db.get_analysis_job(conn, job["id"])["status"] == "queued"
+            assert db.mark_stale_jobs_failed(conn) == 0
+            current = db.get_analysis_job(conn, job["id"])
+            assert current["status"] == "queued"
+            assert current["finished_at"] is None
+            assert current["error"] is None
+        finally:
+            conn.close()
+
+        fn, args = pending.pop()
+        fn(*args)  # stale 恢复已结束（锁已释放）后，执行器才来取 ANALYZE_LOCK
+        conn = db.connect(settings.db_path)
+        try:
+            current = db.get_analysis_job(conn, job["id"])
+            assert current["status"] == "succeeded", current
+            assert current["error"] == ""
+        finally:
+            conn.close()
+    finally:
+        manager.shutdown()
+
+
+def test_queued_job_when_analyze_lock_held_before_release_fails_fast_not_poisoned(
+    settings, monkeypatch
+):
+    """锁在 stale 恢复后仍未释放：执行器取锁失败是正常的快速失败，不是中断误标。"""
+    db.init_db(settings.db_path)
+    manager = JobManager(settings)
+    pending = _pause_executor(manager, monkeypatch)
+    assert ANALYZE_LOCK.acquire(blocking=False)
+    try:
+        job = manager.submit(limit=1, force=False)
+        conn = db.connect(settings.db_path)
+        try:
+            assert db.mark_stale_jobs_failed(conn) == 0
+            current = db.get_analysis_job(conn, job["id"])
+            assert current["status"] == "queued"
+            assert current["finished_at"] is None
+            assert current["error"] is None
+        finally:
+            conn.close()
+
+        fn, args = pending.pop()
+        fn(*args)  # 锁还没释放，执行器此时去取锁
+        conn = db.connect(settings.db_path)
+        try:
+            current = db.get_analysis_job(conn, job["id"])
+            assert current["status"] == "failed", current
+            assert "已有分析任务" in (current.get("error") or "")
+            assert "进程重启" not in (current.get("error") or "")
+            assert current["finished_at"] is not None
+        finally:
+            conn.close()
+    finally:
+        ANALYZE_LOCK.release()
+        manager.shutdown()
+
+
+def test_shutdown_cancels_queued_job_and_releases_its_lease(settings, monkeypatch):
+    """shutdown(cancel_futures=True) 撤掉的排队作业不进 _run，也必须释放租约。"""
+    import threading
+
+    from app import jobs as jobs_mod
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking_batch(*_a, **_k):
+        started.set()
+        release.wait(10)
+        return {"analyzed": 0}
+
+    monkeypatch.setattr(jobs_mod, "analyze_batch", blocking_batch)
+    db.init_db(settings.db_path)
+    manager = JobManager(settings)
+    try:
+        blocker = manager.submit(limit=1, force=False)
+        assert started.wait(5)
+        cancelled = manager.submit(limit=2, force=False)
+        manager.shutdown()
+        release.set()
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            conn = db.connect(settings.db_path)
+            try:
+                blocker_status = db.get_analysis_job(conn, blocker["id"])["status"]
+            finally:
+                conn.close()
+            if blocker_status in ("succeeded", "failed"):
+                break
+            time.sleep(0.05)
+        conn = db.connect(settings.db_path)
+        try:
+            assert db.get_analysis_job(conn, cancelled["id"])["status"] == "queued"
+            assert db.mark_stale_jobs_failed(conn) == 1
+            assert db.get_analysis_job(conn, cancelled["id"])["status"] == "failed"
+        finally:
+            conn.close()
+    finally:
+        release.set()
+        manager.shutdown()
+
+
+def test_prune_dry_run_on_old_database_missing_tables_is_safe(settings):
+    """旧库缺表时预览不抛 no such table、不写库，明确提示先初始化。"""
+    import sqlite3 as _sqlite3
+
+    conn = _sqlite3.connect(str(settings.db_path))
+    conn.execute("CREATE TABLE analyzed_articles (article_id TEXT PRIMARY KEY, analyzed_at TEXT)")
+    conn.execute("INSERT INTO analyzed_articles VALUES ('old1', '2000-01-01 00:00:00')")
+    conn.commit()
+    conn.close()
+    before = settings.db_path.read_bytes()
+    dry = prune(settings, days=90, dry_run=True)
+    assert dry["skipped"] is True and "尚未初始化" in dry["reason"]
+    assert "notification_reads" in dry["missing_tables"]
+    assert settings.db_path.read_bytes() == before
+
+
+def test_two_apps_use_independent_lock_paths(tmp_path, monkeypatch):
+    """同一进程多次 create_app：各 app 的锁绑定各自的 data_dir，互不覆盖。"""
+    from app.main import create_app
+    from app.settings import load_settings
+
+    monkeypatch.setenv("NEWS_SOURCE_MODE", "demo")
+    monkeypatch.setenv("LLM_API_KEY", "")
+    dir_a, dir_b = tmp_path / "a", tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    app_a = create_app(replace(load_settings(), data_dir=dir_a))
+    app_b = create_app(replace(load_settings(), data_dir=dir_b))
+    assert app_a.state.analyze_lock._path().parent == dir_a
+    assert app_b.state.analyze_lock._path().parent == dir_b
+    assert app_a.state.analyze_lock._path() != app_b.state.analyze_lock._path()
