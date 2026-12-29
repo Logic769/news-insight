@@ -9,6 +9,7 @@ the crawler is by `article_id` (the upstream `id` field).
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import logging
 import re
@@ -242,6 +243,18 @@ CREATE INDEX IF NOT EXISTS idx_search_history_user ON user_search_history(user_i
 CREATE INDEX IF NOT EXISTS idx_operation_logs_created ON operation_logs(created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_operation_logs_action ON operation_logs(action, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sites_enabled ON sites(enabled, name);
+
+-- semantic search：每篇已分析文章的嵌入向量（float32 little-endian，L2 单位化后存，cosine = dot）。
+-- 一个 article_id 一行；model 记录生成向量的模型，换模型后按 model 过滤旧行自动失效。
+CREATE TABLE IF NOT EXISTS article_embeddings (
+    article_id TEXT PRIMARY KEY,
+    model      TEXT NOT NULL,
+    dim        INTEGER NOT NULL,
+    vector     BLOB NOT NULL,
+    text_hash  TEXT NOT NULL,       -- sha256(embed_text)[:16]
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_embeddings_model ON article_embeddings(model);
 """
 
 # --- 两套时间口径：定义必须在使用它们的 DDL 之前 ---------------------------
@@ -1650,6 +1663,7 @@ def prune_old_data(
         "favorites",
         "browse_history",
         "notifications",
+        "article_embeddings",
     )
     counts: dict[str, int] = {}
     try:
@@ -2261,4 +2275,81 @@ def search_grouped(
         # 命中，会以为丢了数据。统计口径与 list_analyzed 的 undated_excluded 一致，
         # 且同样不受 _CANDIDATE_LIMIT 截断影响——它是 COUNT(*)，不是对 rows 数一遍。
         "undated_excluded": undated_excluded,
+    }
+
+
+# --- semantic embeddings（语义检索向量表）-----------------------------------
+
+
+def article_embed_text(title: str | None, body: str | None, *, max_chars: int = 500) -> str:
+    """嵌入文本 = 标题 + 换行 + 正文前 max_chars 字（对齐 bge-small-zh 的 512 token 上限）。"""
+    return f"{(title or '').strip()}\n{((body or '')[:max_chars]).strip()}".strip()
+
+
+def embedding_text_hash(text: str) -> str:
+    """text_hash = sha256(embed_text)[:16]：标题/正文变了 hash 就变，自动重嵌。"""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def save_embedding(
+    conn: sqlite3.Connection,
+    *,
+    article_id: str,
+    model: str,
+    dim: int,
+    vector: bytes,
+    text_hash: str,
+    created_at: str | None = None,
+    commit: bool = True,
+) -> None:
+    """UPSERT 一条向量：一个 article_id 只留当前最新的一行。"""
+    conn.execute(
+        "INSERT INTO article_embeddings (article_id, model, dim, vector, text_hash, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT(article_id) DO UPDATE SET model = excluded.model, dim = excluded.dim,"
+        " vector = excluded.vector, text_hash = excluded.text_hash, created_at = excluded.created_at",
+        (article_id, model, int(dim), vector, text_hash, created_at or _now_iso()),
+    )
+    if commit:
+        conn.commit()
+
+
+def missing_embedding_ids(
+    conn: sqlite3.Connection, *, model: str, max_chars: int = 500, limit: int | None = None
+) -> list[str]:
+    """缺当前模型向量、或 text_hash 已过期（标题/正文变了）的文章 id（新的在前）。"""
+    rows = conn.execute(
+        "SELECT a.article_id, a.title, a.body, e.text_hash AS existing_hash"
+        " FROM analyzed_articles a"
+        " LEFT JOIN article_embeddings e ON e.article_id = a.article_id AND e.model = ?"
+        " ORDER BY COALESCE(a.published_at, a.analyzed_at) DESC, a.article_id DESC",
+        (model,),
+    ).fetchall()
+    out: list[str] = []
+    for row in rows:
+        expected = embedding_text_hash(
+            article_embed_text(row["title"], row["body"], max_chars=max_chars)
+        )
+        if row["existing_hash"] == expected:
+            continue
+        out.append(row["article_id"])
+        if limit is not None and len(out) >= limit:
+            break
+    return out
+
+
+def embedding_stats(conn: sqlite3.Connection, *, model: str) -> dict[str, Any]:
+    """向量覆盖率（给回填 CLI / 运维报告用）。"""
+    total = int(conn.execute("SELECT COUNT(*) FROM analyzed_articles").fetchone()[0])
+    covered = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM article_embeddings WHERE model = ?", (model,)
+        ).fetchone()[0]
+    )
+    return {
+        "total": total,
+        "covered": covered,
+        "missing": max(0, total - covered),
+        "coverage": (covered / total) if total else 0.0,
+        "model": model,
     }

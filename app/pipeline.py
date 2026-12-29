@@ -280,6 +280,7 @@ def analyze_batch(
     limit: int,
     force: bool = False,
     concurrency: int | None = None,
+    runtime: Any | None = None,
 ) -> dict:
     workers = concurrency if concurrency is not None else settings.analyze_concurrency
     workers = max(1, min(int(workers), 200))
@@ -476,7 +477,7 @@ def analyze_batch(
             conn, run_id, scanned=scanned, analyzed=analyzed, skipped=skipped, errors=errors, detail=detail
         )
         run_finished = True
-        return {
+        result = {
             "run_id": run_id,
             "mode": mode,
             "scanned": scanned,
@@ -486,6 +487,18 @@ def analyze_batch(
             "tag_engines": engine_counts,
             "llm_enabled": llm.available,
         }
+        # 语义检索：提交后给缺向量/过期的已分析文章补嵌入（best-effort，失败只记日志）。
+        try:
+            from app import model_runtime as _model_runtime_mod
+            from app.backfill_embeddings import embed_missing
+
+            embed_missing(
+                settings,
+                runtime=runtime if runtime is not None else _model_runtime_mod.get_active_runtime(),
+            )
+        except Exception:
+            LOG.exception("分析完成后补嵌入失败（不影响分析结果）")
+        return result
     except Exception as exc:
         # 任何中途异常（详情补全、落库、提交）都要收尾 runs，避免永久“运行中”孤儿行。
         try:

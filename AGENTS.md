@@ -93,6 +93,9 @@ news-insight/
 │   ├── jobs.py                # 进程内异步作业 JobManager + 跨进程 ANALYZE_LOCK
 │   ├── prune.py               # 保留期清理（默认 90 天）
 │   ├── search.py             # 关键词检索与相关度打分（前端拿不到查询覆盖度，排序必须后端算）
+│   ├── search_semantic.py    # 语义检索：向量召回 + 每类 top-K + 重排（mode=semantic）
+│   ├── model_runtime.py      # 本地嵌入/重排模型 runtime（fastembed，同进程；不可用→回退 keyword）
+│   ├── backfill_embeddings.py # 语义检索回填（article_embeddings）与 download-models
 │   ├── backfill.py           # 给历史行回填正文副本（只搬文本，不重跑模型）
 │   ├── db.py                  # SQLite schema 与全部读写函数
 │   ├── main.py                # FastAPI 应用工厂与 /v1 路由
@@ -139,6 +142,9 @@ news-insight/
 | `create_app()` | `app/main.py` | 构建 FastAPI 应用、鉴权中间件与 `/v1` 路由 |
 | `resolve_query()` / `score_article()` | `app/search.py` | 把用户输入映射到闭集标签 + 字面词，并按「标签置信度 × 覆盖度 + 标题/正文命中」打分 |
 | `search_grouped()` | `app/db.py` | 检索入口：候选集 → 打分 → 按 6 大类（含 `other` 兜底）分桶，类内按所选 `sort` 排序（默认相关度降序），返回前端直接渲染的结构 |
+| `search_semantic()` | `app/search_semantic.py` | 语义检索：向量 cosine 召回 → 每类 top-K → 重排 → 阈值过滤；返回同形结构，另加 `mode`/`semantic` 与 `relevance.semantic_score`/`rerank_score` |
+| `LocalModelRuntime` | `app/model_runtime.py` | 进程内 fastembed 嵌入/重排（`local_files_only=True`、threading.Lock 串行）；`available=False` 时回退 keyword |
+| `backfill_embeddings()` / `embed_missing()` / `download_models()` | `app/backfill_embeddings.py` | 回填 `article_embeddings`；analyze 收尾补嵌入；Docker 构建期下载模型 |
 | `search_candidates()` | `app/db.py` | 候选集：`py_norm` 归一后的 `instr` 预筛，截断前按与 `sort` 一致的时间序（`published_asc` 最早优先，其余最新优先，`article_id` 兜底）定序后 `LIMIT`，保证截断集合确定 |
 | `backfill_bodies()` | `app/backfill.py` | 给历史行补 `body`（逐篇取上游详情），可重复执行、单篇失败不中断 |
 | `save_analysis()` | `app/db.py` | 幂等替换单篇分析结果（SAVEPOINT + 可选批量提交） |
@@ -446,6 +452,8 @@ docker compose run --rm insight python -m app <子命令> [args]
 | `backfill-bodies [--limit 500] [--batch 50]` | 给历史行补 `analyzed_articles.body` 与 `body_html`：逐篇调上游 detail 取 `raw_content or content` 与 `body_html`，只 UPDATE 两列且不覆盖已有值，不重跑模型、不改 `analyzed_at`；可重复执行（只挑任一侧为空的行），单篇失败不中断整批，打印 `{"filled","html_filled","failed","skipped","remaining"}`；`demo` 模式直接拒绝（不许碰网络）；候选与分批都按「最新优先 + `article_id` 兜底」取，因此死链不会永久占住小 `--limit` 窗口；每批先取回全部正文再开写事务，网络请求期间不持有未提交事务 |
 | `backfill-industries [--limit 500] [--workers N]` | 给历史行补受控行业：只写 `industry`/`industry_confidence`/`industry_engine`，不重跑标签/抽取/清单；可重复执行（只挑 `industry` 为空的行），打印 `{"scanned","analyzed","skipped","errors","remaining","engines"}` |
 | `backfill-relevance [--limit 500] [--workers N]` | 给历史行补文章级语义相关性：只写 `relevance_score`/`relevance_engine`/`relevance_reason`，不重跑标签/抽取/清单；只挑 `relevance_score IS NULL` 的行走独立 LLM 调用（无 LLM 降级规则），已有分不覆盖；可重复执行，打印同上六个统计键 |
+| `backfill-embeddings [--limit 500] [--batch 32] [--force]` | 语义检索：给已分析文章补 `article_embeddings`（缺行或 `text_hash` 过期）；只写该表，可重复执行到 `remaining=0`；打印 `{"embedded","skipped","failed","remaining"}`；`--force` 全量重算 |
+| `download-models` | 把 `LOCAL_EMBED_MODEL` + `LOCAL_RERANK_MODEL` 下载到 `LOCAL_MODEL_CACHE`（Docker build 用，不碰 DB） |
 | `health` | 打印当前配置（llm_enabled / 数据源模式 / news_base_url / db 路径 / 保留天数） |
 
 示例：
@@ -520,13 +528,15 @@ docker compose run --rm insight python -m app prune --vacuum
 | `test_news_client.py` | `published_desc`、page_size 不超过上游 100、live 报错、auto 回退记录原因、分页、坏 `total_pages`、坏 `content_length`、详情异常不崩、4xx 不回退、去重、详情覆盖顺序 |
 | `test_search.py` | 检索层纯逻辑（`:memory:` 直插数据）：候选截断前按最新定序且保留最新 N 行、`published_at` 为空时按 `analyzed_at` 参与定序、短语映射闭集标签、子片段权重低于整词、空查询、未知词回落字面检索、标签命中压过纯正文命中、分数有界 `[0,1]`、无信号被过滤、按类分组且类内降序、未知词空 groups、正文命中不跨类复制、`per_category` 截断但 `count` 报全量、`categories` 过滤、默认不返回 body 且按需返回、`matched_tags`/`terms` 可排障、非 ASCII 大小写（Ärger/ÖBB/MÜLLER）不敏感、`\u2003`/`\u2009`/`\u2028` 等窄空格被折掉、同一处文本只计一次（含重叠出现）、`matched_terms` 不含被长形态吃掉的形态、高频短词记账不退化成 O(n²)、候选集截断只在真丢行时告警 |
 | `test_search_api.py` | `GET /v1/search` 的 HTTP 契约：未带 key 401、返回 groups、类顺序符合 `categories.json`、类内降序、未知词空 groups、`q` 为空 422、默认无 `body` 字段、`include_body=true` 时有 `body`、`category` 过滤生效 |
+| `test_semantic_search.py` | 语义检索纯逻辑（假 runtime 注入）：cosine 排序、每类 top-K 与 truncated、阈值、rerank 重排与失败回退、两种 sort、min_relevance、undated_excluded、API mode 分发/回退 |
+| `test_model_runtime.py` | `LocalModelRuntime`：缺缓存 / 缺 fastembed → `available=False`、L2 归一与维度校验、rerank logit 的 sigmoid |
 | `test_yaml_lint.py` | 合法/重复键/非法 YAML、SKIP 集合与顶层目录语义、工作目录无关、非 UTF-8、仓库全部 YAML 通过 |
 | `test_backfill.py` | 回填正文与正文 HTML：demo 模式拒绝访问网络、网络请求期间不持有未提交事务（读**主连接**的 `in_transaction`，不是新连接；必须 `batch>1` **且行数 > batch**，否则只覆盖到「单 chunk 边取边写」而漏掉「事务跨过下一批请求」）、`--limit 1` 下死链不钉死窗口（扫描预算与写入上限解耦）、`limit<0`/`batch<1` 在发请求前被拒绝（SQLite 把 `LIMIT -1` 当成不限）、候选截断前排序确定、已有正文的行不被覆盖、已有正文但缺 HTML 时只补 HTML |
 | `test_industries.py` | 受控行业：词表 10 项与缺失文件、规则引擎标题优先与 other 兜底、LLM 表外 id 丢弃并夹紧置信度、LLMError 降级规则、save_analysis 行业落库、set_industry 不覆盖已有值、backfill-industries 只补空行且负数 limit 拒绝、检索按行业过滤、/v1/industries 与 /v1/articles?industry= |
 | `test_relevance.py` | 文章级语义相关性：规则分有界且项目申报类高于 other、LLM 独立一次调用并按 `relevance_body_chars` 截断正文、LLMError 降级规则、`_parse_llm_score` 的 0–100 映射/布尔拒绝/原因截断 |
 | `test_backfill_relevance.py` | `backfill-relevance`：已有分不覆盖、缺失分补规则引擎、`remaining` 归零、二次运行 scanned=0、负数 limit 拒绝 |
 
-基线：宿主机全量 `pytest` **364 passed, 1 warning**（StarletteDeprecationWarning）；只挂 `tests/`（不挂 `tools/`）时相应减少。
+基线：宿主机全量 `pytest` **466 passed, 1 warning**（StarletteDeprecationWarning）；只挂 `tests/`（不挂 `tools/`）时相应减少。
 
 **宿主机跑 pytest 前必须清代理变量**：本机 `NO_PROXY` 形如 `localhost,...,[::1]` 会被 httpx 当成 mounts 模式解析，在 `httpx.Client` 构造处抛 `InvalidURL: invalid literal for int() with base 10: ':1]'`，表现为 19 个与代码无关的失败。`$env:X=''` 清不掉（PowerShell 空串赋值等于删除，子进程仍继承），要显式删除：
 
@@ -709,3 +719,51 @@ curl -s -X POST "http://127.0.0.1:8020/v1/jobs" \
 # 7. 查结果
 curl -s "http://127.0.0.1:8020/v1/extractions?field=deadline" -H "X-API-Key: $INSIGHT_API_KEY"
 ```
+
+---
+
+## 15. 语义检索（嵌入 + 重排，V3 新增）
+
+`GET /v1/search` 默认走语义检索：本地 fastembed 嵌入模型（`BAAI/bge-small-zh-v1.5`，512 维）向量召回 + 重排模型（`BAAI/bge-reranker-base`）重排。两个模型在 news-insight 进程内加载（同镜像、同容器、同进程，无新容器/端口），权重烘焙在镜像 `/app/models`。`?mode=keyword` 保留原关键词路径。
+
+### 15.1 配置（全部环境变量）
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `SEARCH_MODE` | `semantic` | 默认检索模式：`semantic` / `keyword` |
+| `EMBEDDING_BACKEND` | `local` | `local` 进程内 fastembed；`none` 强制 keyword |
+| `LOCAL_EMBED_MODEL` | `BAAI/bge-small-zh-v1.5` | 嵌入模型（dim 512） |
+| `LOCAL_RERANK_MODEL` | `BAAI/bge-reranker-base` | 重排模型 |
+| `LOCAL_MODEL_CACHE` | `/app/models` | 模型缓存目录（镜像内烘焙） |
+| `LOCAL_MODEL_THREADS` | `4` | ONNX 线程数 |
+| `EMBEDDING_DIM` | `512` | 嵌入维度（校验） |
+| `EMBED_MAX_CHARS` | `500` | 嵌入文本正文截断（`title` + `\n` + 正文前 N 字） |
+| `RERANK_MAX_PER_CATEGORY` | `3` | 每类送重排候选上限 `K = min(per_category, 该值)` |
+| `RERANK_DOC_CHARS` | `300` | 重排文档正文截断 |
+| `RERANK_MIN_SCORE` | `0.2` | 最终分阈值（rerank 分；无重排时用 cosine） |
+| `RERANK_ENABLED` | `1` | `0` 关闭重排（只用 cosine） |
+
+### 15.2 检索契约（只加字段）
+
+- 请求：`/v1/search` 新增可选 `mode`（`semantic`|`keyword`，默认 `SEARCH_MODE`，非法 422）。
+- 顶层新增 `mode` 与 `semantic: {embedding_model, reranked, rerank_model, candidates}`；回退 keyword 时另有 `semantic.fallback_reason`。
+- `item.relevance` 保留旧 6 键，另加 `semantic_score`（cosine 夹到 [0,1]）与 `rerank_score`（无重排为 null）；`score` = rerank 分（有重排）或 `semantic_score`。
+- 语义模式 `total` = 通过阈值的篇数（每类 top-K 候选内，K = `min(per_category, RERANK_MAX_PER_CATEGORY)`，6 类最多 K×6）；`count` = 每类过阈值数；`items` 再被 `per_category` 截断；`truncated` = 有类别的候选数超过 K 被 top-K 截断（不是 keyword 的 `_CANDIDATE_LIMIT=2000` 含义）。
+- 过滤（category/industry/source/published_from/to/min_relevance）与 sort 口径同 keyword。
+- 降级：runtime 不可用（无 fastembed / 无模型缓存 / 未回填 / 抛错）→ 自动回退 `db.search_grouped`，响应 `mode:"keyword"`；重排失败 → 用 cosine，`reranked:false`；显式 `?mode=keyword` 与旧版一致（只多 `mode` 字段）。
+- 嵌入文本 = `title.strip() + "\n" + body[:EMBED_MAX_CHARS].strip()`；`text_hash = sha256(embed_text)[:16]`（标题/正文变化 → 自动重嵌）。
+
+### 15.3 数据表与 CLI
+
+- `article_embeddings(article_id PK, model, dim, vector BLOB float32 LE 已 L2 单位化, text_hash, created_at)` + `idx_embeddings_model(model)`；`prune_old_data` 的 tables 已包含它。
+- `python -m app backfill-embeddings --limit 500 --batch 32 [--force]` → `{"embedded","skipped","failed","remaining"}`；可重复执行到 `remaining=0`。
+- `python -m app download-models` → 下载两个模型到 `LOCAL_MODEL_CACHE`（Docker build 阶段用，不碰 DB）。
+- `analyze_batch()` 收尾（提交后）best-effort 调 `embed_missing`（已分析文章缺向量也顺手补）。
+- 依赖：`fastembed==0.10.0` 在 `[models]` 可选依赖里（CI 的 `[dev]` 不装；`import fastembed` 必须懒加载）；`numpy>=1.26` 是核心依赖。fastembed 的 cross-encoder 返回原始 logit，已用 sigmoid 压到 [0,1]。实测 `BAAI/bge-reranker-base` 的 ONNX 权重约 1.04GB（非 0.3GB 估），内存按实测为准。
+
+### 15.4 代码入口
+
+- `app/model_runtime.py`：`LocalModelRuntime`（懒 import fastembed、`local_files_only=True`、threading.Lock、`available`/`rerank_available`）；`build_model_runtime(settings)`；`set_active_runtime`/`get_active_runtime`。
+- `app/search_semantic.py`：`search_semantic()` / `SemanticSearchUnavailable` / `article_embed_text` 由 db 提供。
+- `app/backfill_embeddings.py`：`backfill_embeddings()` / `embed_missing()` / `download_models()`。
+- `app/main.py`：lifespan 建 runtime 放 `app.state.model_runtime`；`/v1/search` 的 mode 分发与回退。

@@ -20,10 +20,11 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from app import __version__, accounts, auth, checklist_service, db, recommend, wire
+from app import __version__, accounts, auth, checklist_service, db, recommend, search_semantic, wire
 from app.extraction import load_schemas
 from app.jobs import ANALYZE_LOCK, JobManager, JobQueueFull  # noqa: F401 - ANALYZE_LOCK re-exported for callers/tests
 from app.lockfile import ProcessFileLock
+from app.model_runtime import build_model_runtime, set_active_runtime
 from app.news_client import NewsClient, UpstreamError
 from app.pipeline import analyze_batch, connect
 from app.prune import prune
@@ -330,7 +331,30 @@ async def lifespan(app: FastAPI):
             LOG.info("启动清理: %s", result.get("deleted"))
     except Exception:
         LOG.exception("启动清理失败（不影响服务启动）")
+    # 语义检索：本地嵌入/重排 runtime（进程内；加载失败不影响启动 → keyword 回退）
+    try:
+        runtime = app.state.model_runtime
+        if runtime is None:
+            runtime = build_model_runtime(settings)
+            app.state.model_runtime = runtime
+        set_active_runtime(runtime)
+        if runtime is not None and not getattr(runtime, "available", False):
+            loaded = await run_in_threadpool(runtime.load)
+            if loaded:
+                LOG.info(
+                    "ModelRuntime loaded (embed=%s dim=%d, rerank=%s)",
+                    settings.local_embed_model,
+                    settings.embedding_dim,
+                    settings.local_rerank_model if runtime.rerank_available else "unavailable",
+                )
+            else:
+                LOG.warning("ModelRuntime unavailable（语义检索将回退 keyword）: %s", runtime.load_error)
+    except Exception:
+        LOG.exception("初始化本地模型运行时失败（语义检索将回退 keyword）")
+        app.state.model_runtime = None
+        set_active_runtime(None)
     yield
+    set_active_runtime(None)
     manager.shutdown()
 
 
@@ -346,6 +370,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # 多次 create_app（嵌入式/测试）时不会因为全局 ANALYZE_LOCK 被后一次改写
     # 而让先创建的 app 锁到别的目录。同一 data_dir 的不同实例仍通过文件锁互斥。
     app.state.analyze_lock = ProcessFileLock(data_dir=app.state.settings.data_dir)
+    app.state.model_runtime = None
 
     @app.middleware("http")
     async def auth_middleware(request: Request, call_next):
@@ -1475,6 +1500,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         sort: str = Query(default="relevance", description="类内排序：relevance/published_desc/published_asc"),
         per_category: int = Query(default=20, ge=1, le=100, description="每个大类返回多少条"),
         include_body: bool = Query(default=False, description="是否返回正文（默认不返回，节省带宽）"),
+        mode: str | None = Query(default=None, description="检索模式：semantic / keyword（默认取 SEARCH_MODE）"),
     ) -> dict:
         """按关键词检索，结果按 6 大类分组、类内按相关度排序。
 
@@ -1493,30 +1519,76 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         sources = _split_multi(source)
         _, tags = load_vocab(s.vocab_dir)
         _, categories = load_categories(s.vocab_dir)
+        requested_mode = (mode or s.search_mode or "semantic").strip().lower()
+        if requested_mode not in ("semantic", "keyword"):
+            raise HTTPException(status_code=422, detail=f"未知检索模式: {mode}")
         conn = connect(s)
         history_id: int | None = None
         try:
-            result = db.search_grouped(
-                conn,
-                raw_query=q,
-                tags=tags,
-                category_order=tuple(c.id for c in categories),
-                # 与 source 共用 _split_multi：?category= 传空串时 FastAPI 给出 [""]，
-                # 直接透传会让 SQL 变成 COALESCE(category,'') IN ('')，只命中「分类上线
-                # 前的历史 NULL 行」，静默返回一堆与用户意图无关的结果。空串一律当「没传」
-                # ——注意过滤后可能变成空列表，而 search_candidates 把空列表当作「筛选后
-                # 无结果」，所以 _split_multi 收尾返回 None（不传），否则 ?category= 反而
-                # 返回空集。逗号写法（?category=a,b）同样拆开，理由见 _split_multi。
-                categories=_split_multi(category),
-                industries=_split_multi(industry),
-                sources=sources,
-                published_from=since,
-                published_to=until,
-                min_relevance=min_relevance,
-                per_category=per_category,
-                include_body=include_body,
-                sort=sort,
-            )
+            semantic_result: dict | None = None
+            fallback_reason = ""
+            if requested_mode == "semantic":
+                runtime = getattr(app.state, "model_runtime", None)
+                if runtime is None or not getattr(runtime, "available", False):
+                    fallback_reason = "本地模型不可用"
+                else:
+                    try:
+                        semantic_result = search_semantic.search_semantic(
+                            conn,
+                            raw_query=q,
+                            tags=tags,
+                            runtime=runtime,
+                            embedding_model=s.local_embed_model,
+                            rerank_model=s.local_rerank_model,
+                            category_order=tuple(c.id for c in categories),
+                            categories=_split_multi(category),
+                            industries=_split_multi(industry),
+                            sources=sources,
+                            published_from=since,
+                            published_to=until,
+                            min_relevance=min_relevance,
+                            per_category=per_category,
+                            include_body=include_body,
+                            sort=sort,
+                            embed_max_chars=s.embed_max_chars,
+                            rerank_max_per_category=s.rerank_max_per_category,
+                            rerank_doc_chars=s.rerank_doc_chars,
+                            rerank_min_score=s.rerank_min_score,
+                            rerank_enabled=s.rerank_enabled,
+                        )
+                    except search_semantic.SemanticSearchUnavailable as exc:
+                        LOG.warning("语义检索不可用，回退关键词路径: %s", exc)
+                        fallback_reason = str(exc)
+                    except Exception as exc:  # runtime 抛错也必须回退，不能把检索打成 500
+                        LOG.exception("语义检索失败，回退关键词路径")
+                        fallback_reason = f"{type(exc).__name__}: {exc}"
+            if semantic_result is not None:
+                result = semantic_result
+            else:
+                result = db.search_grouped(
+                    conn,
+                    raw_query=q,
+                    tags=tags,
+                    category_order=tuple(c.id for c in categories),
+                    # 与 source 共用 _split_multi：?category= 传空串时 FastAPI 给出 [""]，
+                    # 直接透传会让 SQL 变成 COALESCE(category,'') IN ('')，只命中「分类上线
+                    # 前的历史 NULL 行」，静默返回一堆与用户意图无关的结果。空串一律当「没传」
+                    # ——注意过滤后可能变成空列表，而 search_candidates 把空列表当作「筛选后
+                    # 无结果」，所以 _split_multi 收尾返回 None（不传），否则 ?category= 反而
+                    # 返回空集。逗号写法（?category=a,b）同样拆开，理由见 _split_multi。
+                    categories=_split_multi(category),
+                    industries=_split_multi(industry),
+                    sources=sources,
+                    published_from=since,
+                    published_to=until,
+                    min_relevance=min_relevance,
+                    per_category=per_category,
+                    include_body=include_body,
+                    sort=sort,
+                )
+                result["mode"] = "keyword"
+                if requested_mode == "semantic":
+                    result["semantic"] = {"fallback_reason": fallback_reason or "semantic unavailable"}
         finally:
             conn.close()
         # 登录用户的检索自动留痕：前端不用额外发一次请求，点击归因

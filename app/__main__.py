@@ -44,6 +44,13 @@ def main() -> int:
     p_br.add_argument("--limit", type=int, default=500)
     p_br.add_argument("--workers", type=int, default=None)
 
+    p_be = sub.add_parser("backfill-embeddings", help="为已分析文章补语义检索嵌入向量（可重复运行）")
+    p_be.add_argument("--limit", type=int, default=500)
+    p_be.add_argument("--batch", type=int, default=32)
+    p_be.add_argument("--force", action="store_true")
+
+    sub.add_parser("download-models", help="下载本地嵌入/重排模型到 LOCAL_MODEL_CACHE（Docker build 用）")
+
     sub.add_parser("init", help="初始化数据库")
     sub.add_parser("health", help="打印当前配置")
 
@@ -84,6 +91,24 @@ def main() -> int:
         result = backfill_relevance(settings, limit=args.limit, workers=args.workers)
         print(json.dumps(result, ensure_ascii=False))
         return 0
+    if args.cmd == "backfill-embeddings":
+        from app.backfill_embeddings import backfill_embeddings
+
+        try:
+            result = backfill_embeddings(
+                settings, limit=args.limit, batch=args.batch, force=args.force
+            )
+        except (RuntimeError, ValueError) as exc:
+            print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            return 2
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    if args.cmd == "download-models":
+        from app.backfill_embeddings import download_models
+
+        print(json.dumps(download_models(settings), ensure_ascii=False))
+        return 0
+
     if args.cmd == "prune":
         result = prune(
             settings, days=args.days, dry_run=args.dry_run, do_vacuum=args.vacuum

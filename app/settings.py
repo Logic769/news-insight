@@ -87,6 +87,22 @@ class Settings:
     # 异步作业排队上限（queued + running）：超过后 POST /v1/jobs 返回 429。
     max_pending_jobs: int = field(default_factory=lambda: _env_int_range("ANALYZE_MAX_PENDING_JOBS", 50, 1, 1000))
 
+    # --- semantic search（语义检索，V3 新增）-----------------------------
+    # 检索模式：semantic（默认，向量召回 + 重排）/ keyword（旧关键词打分）
+    search_mode: str = field(default_factory=lambda: _env("SEARCH_MODE", "semantic").lower())
+    # local = 进程内 fastembed；none = 强制走关键词路径
+    embedding_backend: str = field(default_factory=lambda: _env("EMBEDDING_BACKEND", "local").lower())
+    local_embed_model: str = field(default_factory=lambda: _env("LOCAL_EMBED_MODEL", "BAAI/bge-small-zh-v1.5"))
+    local_rerank_model: str = field(default_factory=lambda: _env("LOCAL_RERANK_MODEL", "BAAI/bge-reranker-base"))
+    local_model_cache: str = field(default_factory=lambda: _env("LOCAL_MODEL_CACHE", "/app/models"))
+    local_model_threads: int = field(default_factory=lambda: _env_int_range("LOCAL_MODEL_THREADS", 4, 1, 64))
+    embedding_dim: int = field(default_factory=lambda: _env_int("EMBEDDING_DIM", 512))
+    embed_max_chars: int = field(default_factory=lambda: _env_int_range("EMBED_MAX_CHARS", 500, 1, 100000))
+    rerank_max_per_category: int = field(default_factory=lambda: _env_int_range("RERANK_MAX_PER_CATEGORY", 3, 0, 100))
+    rerank_doc_chars: int = field(default_factory=lambda: _env_int_range("RERANK_DOC_CHARS", 300, 1, 100000))
+    rerank_min_score: float = field(default_factory=lambda: _env_float("RERANK_MIN_SCORE", 0.2))
+    rerank_enabled: bool = field(default_factory=lambda: _env("RERANK_ENABLED", "1").lower() not in ("0", "false", "no"))
+
     # --- storage --------------------------------------------------------
     data_dir: Path = field(default_factory=lambda: Path(_env("DATA_DIR", "/app/data")))
     fixtures_dir: Path = field(default_factory=lambda: Path(_env("FIXTURES_DIR", "")) if _env("FIXTURES_DIR") else Path(__file__).resolve().parent.parent / "fixtures")

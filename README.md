@@ -146,7 +146,7 @@ docker compose run --rm insight python -m app prune --vacuum    # 删除并回�
 | GET/POST/DELETE | `/v1/me/search-history`、`/v1/me/search-history/{id}`、`/v1/me/search-history/{id}/click` | 搜索历史：倒序列表（`limit`≤200、`offset`）、手工补录一次、删除单条、清空；`{id}/click` 把点击的文章回填到该条记录，供个性化画像加权。**`GET /v1/search` 会自动留痕**（登录用户，10 分钟内同词只更新时间与结果数），响应 `meta.search_history_id` 就是这次记录，前端点结果时带上它即可闭环归因 |
 | GET/POST/PATCH/DELETE | `/v1/admin/users`、`/v1/admin/users/{id}`、`/v1/admin/users/{id}/reset-password`、`/v1/admin/sites`、`/v1/admin/stats`、`/v1/admin/operation-logs` | 管理员：用户/站点 CRUD、重置密码、统计看板、操作日志；登录管理员不能禁用/降级自己，服务级 API key 等同超级权限；`admin/sites` 代理 news-crawler 的 `/v1/admin/sites`（写前由爬虫备份配置，接口型源只能改非接口字段）；`admin/stats` 的每日趋势、任务数与成功率均按近 N 天（本地日）统计 |
 | POST | `/v1/analyze?limit=10&force=false` | 跑一批：拉取 → 打标 → 抽取 → 入库（同步兼容接口，`limit` 上限 50） |
-| GET | `/v1/search?q=&category=&industry=&source=&published_from=&published_to=&sort=&per_category=&include_body=&min_relevance=` | 关键词检索：结果按 6 大类分组、类内按所选 `sort` 排序（**排序全部在后端算完**，前端只渲染）；`q` 必填 1–100 字；登录用户的这次检索会被自动记入搜索历史，响应 `meta.search_history_id` 供点击归因 |
+| GET | `/v1/search?q=&category=&industry=&source=&published_from=&published_to=&sort=&per_category=&include_body=&min_relevance=` | 关键词检索：结果按 6 大类分组、类内按所选 `sort` 排序（**排序全部在后端算完**，前端只渲染）；`q` 必填 1–100 字；登录用户的这次检索会被自动记入搜索历史，响应 `meta.search_history_id` 供点击归因；可选 `mode=semantic|keyword`（默认 `SEARCH_MODE`），语义检索见「语义检索（V3 新增）」 |
 | POST | `/v1/jobs` | 提交异步分析作业，202 返回 `{"code": 0, "msg": "ok", "data": {"id": ...}}`；body `{"limit":1000,"force":false,"concurrency":100}`，`limit` 上限 10000；排队超过 `ANALYZE_MAX_PENDING_JOBS` 返回 429 |
 | GET | `/v1/jobs`、`/v1/jobs/{job_id}` | 作业列表与状态（`queued`/`running`/`succeeded`/`failed`，含结果统计） |
 | GET | `/v1/articles?...&include_highlights=true` | `include_highlights` 默认 `false`：只有 ≥80 分的文章才附 `highlights`（要素摘要），列表默认不带该字段以节省带宽 |
@@ -360,8 +360,42 @@ python -m app backfill-bodies --limit 500 --batch 50
 - `category=` 不做闭集校验，未知类返回空结果而不是 422（同 `/v1/articles?category=`）；
 - 分类功能上线前分析的历史行 `category` 为 `NULL`（≠ `other`），它们会单独成组，`category_order` 之外排在最后。
 
-### 鉴权
+### 语义检索（V3 新增：嵌入 + 重排）
 
+自 V3 起 `GET /v1/search` 默认走语义检索：`fastembed` 在 `news-insight` 进程内加载 `BAAI/bge-small-zh-v1.5`（512 维）做向量召回，再用 `BAAI/bge-reranker-base` 对每类 top-K 候选重排。模型权重烘焙在镜像 `/app/models`，运行时完全离线，不新增容器/端口。
+
+```bash
+curl -H "X-API-Key: $KEY" "http://localhost:8020/v1/search?q=企业研发有什么补贴&mode=semantic"
+curl -H "X-API-Key: $KEY" "http://localhost:8020/v1/search?q=专精特新&mode=keyword"    # 旧关键词打分
+```
+
+- `mode`：`semantic`（默认，取 `SEARCH_MODE`）/ `keyword`；非法值 422。
+- 顶层新增 `mode` 与 `semantic: {embedding_model, reranked, rerank_model, candidates}`；回退 keyword 时带 `semantic.fallback_reason`。
+- `item.relevance` 保留旧 6 键，另加 `semantic_score`（cosine 夹到 0–1）与 `rerank_score`（无重排为 null）；`score` = rerank 分（有重排）或 `semantic_score`。
+- `total` = 通过 `RERANK_MIN_SCORE` 阈值的篇数（每类 top-K 候选内，K = `min(per_category, RERANK_MAX_PER_CATEGORY)`）；`truncated` 表示有类别的候选被 K 截断。
+- runtime 不可用 / 没有向量（未回填）/ 抛错 → 自动回退关键词路径，`mode:"keyword"`；`RERANK_ENABLED=0` 或重排失败 → 用 cosine 分，`reranked:false`。
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `SEARCH_MODE` | `semantic` | 默认检索模式 |
+| `EMBEDDING_BACKEND` | `local` | `none` 强制关键词 |
+| `LOCAL_EMBED_MODEL` | `BAAI/bge-small-zh-v1.5` | 嵌入模型（512 维） |
+| `LOCAL_RERANK_MODEL` | `BAAI/bge-reranker-base` | 重排模型 |
+| `LOCAL_MODEL_CACHE` | `/app/models` | 模型缓存（镜像内置） |
+| `LOCAL_MODEL_THREADS` | `4` | ONNX 线程数 |
+| `EMBED_MAX_CHARS` | `500` | 嵌入正文截断 |
+| `RERANK_MAX_PER_CATEGORY` | `3` | 每类送重排候选上限 K |
+| `RERANK_DOC_CHARS` | `300` | 重排文档正文截断 |
+| `RERANK_MIN_SCORE` | `0.2` | 最终分阈值 |
+| `RERANK_ENABLED` | `1` | `0` 关闭重排 |
+
+```bash
+# 回填向量（V3 数据快照已带全量向量，一般无需再跑）
+docker compose exec news-insight python -m app backfill-embeddings --limit 2000 --batch 32
+# 重复到 remaining=0
+```
+
+### 鉴权
 入站支持两种凭据：用户登录后的数据库会话 `Authorization: Bearer <token>`（`/v1/auth/login` 获取，按 users/sessions 校验、可撤销、过期失效），或服务级 `X-API-Key: <INSIGHT_API_KEY>`。设置 `INSIGHT_API_KEY` 后，除 `/health`、`/docs`、`/openapi.json` 外都要求其中一种；`INSIGHT_REQUIRE_AUTH=1` 表示强制（未配置 key 时业务请求一律 401）。无鉴权部署下匿名只能读 `/v1/notifications`，写已读必须登录或服务 key。注意 `NEWS_API_KEY` 是**出站**凭证（访问爬虫），与本服务入站鉴权无关。
 
 `/v1/analyze` 是同步兼容接口，`limit` 上限 50；分析作业**全局串行**，同步接口遇到已有批次会立刻返回 409，异步作业遇到分析锁被占用会直接标 `failed`（不会并行烧 token），排队作业总数超过 `ANALYZE_MAX_PENDING_JOBS` 时 `POST /v1/jobs` 返回 429。长批次请用 `POST /v1/jobs` + 轮询；单篇内部依次「行业 → 语义相关性 → 分大类 → 打标 → 抽取 → 清单」，最多 6 次串行 LLM 调用，整体吞吐由 `ANALYZE_CONCURRENCY`（默认 100）决定。
