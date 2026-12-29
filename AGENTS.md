@@ -726,11 +726,13 @@ curl -s "http://127.0.0.1:8020/v1/extractions?field=deadline" -H "X-API-Key: $IN
 
 `GET /v1/search` 默认走语义检索：本地 fastembed 嵌入模型（`BAAI/bge-small-zh-v1.5`，512 维）向量召回 + 重排模型（`BAAI/bge-reranker-base`）重排。两个模型在 news-insight 进程内加载（同镜像、同容器、同进程，无新容器/端口），权重烘焙在镜像 `/app/models`。`?mode=keyword` 保留原关键词路径。
 
+**文号/数字类查询自动 hybrid**：`mode=semantic` 下若查询被判定为文号/数字类（含数字 / 文号标记 `〔〕号函` / 常见文号前缀词，见 `is_doc_number_query`），自动改走 hybrid（关键词候选 ∪ 语义候选 → 重排），响应 `mode:"hybrid"`；自然语言查询仍走纯 semantic（`mode:"semantic"`）。
+
 ### 15.1 配置（全部环境变量）
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `SEARCH_MODE` | `semantic` | 默认检索模式：`semantic` / `keyword` |
+| `SEARCH_MODE` | `semantic` | 默认检索模式：`semantic` / `keyword` / `hybrid` |
 | `EMBEDDING_BACKEND` | `local` | `local` 进程内 fastembed；`none` 强制 keyword |
 | `LOCAL_EMBED_MODEL` | `BAAI/bge-small-zh-v1.5` | 嵌入模型（dim 512） |
 | `LOCAL_RERANK_MODEL` | `BAAI/bge-reranker-base` | 重排模型 |
@@ -742,15 +744,18 @@ curl -s "http://127.0.0.1:8020/v1/extractions?field=deadline" -H "X-API-Key: $IN
 | `RERANK_DOC_CHARS` | `300` | 重排文档正文截断 |
 | `RERANK_MIN_SCORE` | `0.2` | 最终分阈值（rerank 分；无重排时用 cosine） |
 | `RERANK_ENABLED` | `1` | `0` 关闭重排（只用 cosine） |
+| `HYBRID_KEYWORD_TOP` | `10` | hybrid 关键词侧并入的全局 top-N 候选上限 |
 
 ### 15.2 检索契约（只加字段）
 
-- 请求：`/v1/search` 新增可选 `mode`（`semantic`|`keyword`，默认 `SEARCH_MODE`，非法 422）。
-- 顶层新增 `mode` 与 `semantic: {embedding_model, reranked, rerank_model, candidates}`；回退 keyword 时另有 `semantic.fallback_reason`。
-- `item.relevance` 保留旧 6 键，另加 `semantic_score`（cosine 夹到 [0,1]）与 `rerank_score`（无重排为 null）；`score` = rerank 分（有重排）或 `semantic_score`。
+- 请求：`/v1/search` 可选 `mode`：`semantic` | `keyword` | `hybrid`（默认 `SEARCH_MODE`；非法 422）。`mode=semantic` 对文号/数字类查询自动升级为 `hybrid`（响应 `mode:"hybrid"`）；`mode=hybrid` 可显式强制。
+- 顶层新增 `mode` 与 `semantic: {embedding_model, reranked, rerank_model, candidates}`（hybrid 另有 `keyword_candidates`）；回退 keyword 时另有 `semantic.fallback_reason`。
+- `item.relevance` 保留旧 6 键，另加 `semantic_score`（cosine 夹到 [0,1]；hybrid 的关键词侧候选无 cosine → `null`）与 `rerank_score`（无重排为 null）；`score` = rerank 分（有重排）或 `semantic_score`。
 - 语义模式 `total` = 通过阈值的篇数（每类 top-K 候选内，K = `min(per_category, RERANK_MAX_PER_CATEGORY)`，6 类最多 K×6）；`count` = 每类过阈值数；`items` 再被 `per_category` 截断；`truncated` = 有类别的候选数超过 K 被 top-K 截断（不是 keyword 的 `_CANDIDATE_LIMIT=2000` 含义）。
+- **hybrid**（`mode=hybrid` 或 semantic 自动路由）：`db.search_grouped` 的关键词结果按分取全局前 `HYBRID_KEYWORD_TOP` 篇 ∪ 语义每类 top-K，按 `article_id` 去重后统一重排、过 `RERANK_MIN_SCORE`、分组排序。`semantic.candidates` 为并集送去重排的篇数，`semantic.keyword_candidates` 为实际新增的关键词侧篇数；`truncated` 还包含「关键词候选超过 `HYBRID_KEYWORD_TOP` 被截」。hybrid 必须要有可用重排（`RERANK_ENABLED=0` 或重排失败 → 抛 `SemanticSearchUnavailable` → 回退 keyword 路径）。
 - 过滤（category/industry/source/published_from/to/min_relevance）与 sort 口径同 keyword。
-- 降级：runtime 不可用（无 fastembed / 无模型缓存 / 未回填 / 抛错）→ 自动回退 `db.search_grouped`，响应 `mode:"keyword"`；重排失败 → 用 cosine，`reranked:false`；显式 `?mode=keyword` 与旧版一致（只多 `mode` 字段）。
+- 降级：runtime 不可用（无 fastembed / 无模型缓存 / 未回填 / 抛错）→ 自动回退 `db.search_grouped`，响应 `mode:"keyword"`；纯 semantic 重排失败 → 用 cosine，`reranked:false`；hybrid 重排不可用 → 回退 keyword。显式 `?mode=keyword` 与旧版一致（只多 `mode` 字段）。
+- **查询判定**（`search_semantic.is_doc_number_query`）：含数字（含全角）→ True；含 `〔〕号函` → True；含 `DOC_NUMBER_KEYWORDS` 文号前缀（国科发/财教/工信部/国办发/发改财金/沪科/粤科函…）→ True；其余（含无数字的纯中文自然语言）→ False 走纯 semantic。
 - 嵌入文本 = `title.strip() + "\n" + body[:EMBED_MAX_CHARS].strip()`；`text_hash = sha256(embed_text)[:16]`（标题/正文变化 → 自动重嵌）。
 
 ### 15.3 数据表与 CLI
@@ -764,6 +769,6 @@ curl -s "http://127.0.0.1:8020/v1/extractions?field=deadline" -H "X-API-Key: $IN
 ### 15.4 代码入口
 
 - `app/model_runtime.py`：`LocalModelRuntime`（懒 import fastembed、`local_files_only=True`、threading.Lock、`available`/`rerank_available`）；`build_model_runtime(settings)`；`set_active_runtime`/`get_active_runtime`。
-- `app/search_semantic.py`：`search_semantic()` / `SemanticSearchUnavailable` / `article_embed_text` 由 db 提供。
+- `app/search_semantic.py`：`search_semantic(..., hybrid=..., keyword_top=...)` / `is_doc_number_query()` / `DOC_NUMBER_KEYWORDS` / `SemanticSearchUnavailable` / `article_embed_text` 由 db 提供。
 - `app/backfill_embeddings.py`：`backfill_embeddings()` / `embed_missing()` / `download_models()`。
 - `app/main.py`：lifespan 建 runtime 放 `app.state.model_runtime`；`/v1/search` 的 mode 分发与回退。

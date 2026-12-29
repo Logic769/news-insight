@@ -1500,7 +1500,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         sort: str = Query(default="relevance", description="类内排序：relevance/published_desc/published_asc"),
         per_category: int = Query(default=20, ge=1, le=100, description="每个大类返回多少条"),
         include_body: bool = Query(default=False, description="是否返回正文（默认不返回，节省带宽）"),
-        mode: str | None = Query(default=None, description="检索模式：semantic / keyword（默认取 SEARCH_MODE）"),
+        mode: str | None = Query(default=None, description="检索模式：semantic / keyword / hybrid（默认取 SEARCH_MODE；semantic 下文号/数字类自动 hybrid）"),
     ) -> dict:
         """按关键词检索，结果按 6 大类分组、类内按相关度排序。
 
@@ -1520,14 +1520,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _, tags = load_vocab(s.vocab_dir)
         _, categories = load_categories(s.vocab_dir)
         requested_mode = (mode or s.search_mode or "semantic").strip().lower()
-        if requested_mode not in ("semantic", "keyword"):
+        if requested_mode not in ("semantic", "keyword", "hybrid"):
             raise HTTPException(status_code=422, detail=f"未知检索模式: {mode}")
+        # 文号/数字类查询自动 hybrid；自然语言查询保持纯 semantic。
+        use_hybrid = requested_mode == "hybrid" or (
+            requested_mode == "semantic" and search_semantic.is_doc_number_query(q)
+        )
         conn = connect(s)
         history_id: int | None = None
         try:
             semantic_result: dict | None = None
             fallback_reason = ""
-            if requested_mode == "semantic":
+            if requested_mode in ("semantic", "hybrid"):
                 runtime = getattr(app.state, "model_runtime", None)
                 if runtime is None or not getattr(runtime, "available", False):
                     fallback_reason = "本地模型不可用"
@@ -1555,6 +1559,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             rerank_doc_chars=s.rerank_doc_chars,
                             rerank_min_score=s.rerank_min_score,
                             rerank_enabled=s.rerank_enabled,
+                            hybrid=use_hybrid,
+                            keyword_top=s.hybrid_keyword_top,
                         )
                     except search_semantic.SemanticSearchUnavailable as exc:
                         LOG.warning("语义检索不可用，回退关键词路径: %s", exc)
@@ -1587,7 +1593,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     sort=sort,
                 )
                 result["mode"] = "keyword"
-                if requested_mode == "semantic":
+                if requested_mode in ("semantic", "hybrid"):
                     result["semantic"] = {"fallback_reason": fallback_reason or "semantic unavailable"}
         finally:
             conn.close()

@@ -369,8 +369,9 @@ curl -H "X-API-Key: $KEY" "http://localhost:8020/v1/search?q=企业研发有什�
 curl -H "X-API-Key: $KEY" "http://localhost:8020/v1/search?q=专精特新&mode=keyword"    # 旧关键词打分
 ```
 
-- `mode`：`semantic`（默认，取 `SEARCH_MODE`）/ `keyword`；非法值 422。
-- 顶层新增 `mode` 与 `semantic: {embedding_model, reranked, rerank_model, candidates}`；回退 keyword 时带 `semantic.fallback_reason`。
+- `mode`：`semantic`（默认，取 `SEARCH_MODE`）/ `keyword` / `hybrid`；非法值 422。
+- **文号/数字类查询自动 hybrid**：`mode=semantic` 下含数字（如 `2026年度`、`第848号`、`GB/T 19001`）、文号标记（`〔〕号函`）或常见文号前缀词（国科发/财教/工信部…）的查询，自动走「关键词候选 ∪ 语义候选 → 重排」，响应 `mode:"hybrid"`；自然语言查询仍为 `mode:"semantic"`。`mode=hybrid` 可显式强制。
+- 顶层新增 `mode` 与 `semantic: {embedding_model, reranked, rerank_model, candidates}`（hybrid 另有 `keyword_candidates`）；回退 keyword 时带 `semantic.fallback_reason`。
 - `item.relevance` 保留旧 6 键，另加 `semantic_score`（cosine 夹到 0–1）与 `rerank_score`（无重排为 null）；`score` = rerank 分（有重排）或 `semantic_score`。
 - `total` = 通过 `RERANK_MIN_SCORE` 阈值的篇数（每类 top-K 候选内，K = `min(per_category, RERANK_MAX_PER_CATEGORY)`）；`truncated` 表示有类别的候选被 K 截断。
 - runtime 不可用 / 没有向量（未回填）/ 抛错 → 自动回退关键词路径，`mode:"keyword"`；`RERANK_ENABLED=0` 或重排失败 → 用 cosine 分，`reranked:false`。
@@ -388,6 +389,7 @@ curl -H "X-API-Key: $KEY" "http://localhost:8020/v1/search?q=专精特新&mode=k
 | `RERANK_DOC_CHARS` | `300` | 重排文档正文截断 |
 | `RERANK_MIN_SCORE` | `0.2` | 最终分阈值 |
 | `RERANK_ENABLED` | `1` | `0` 关闭重排 |
+| `HYBRID_KEYWORD_TOP` | `10` | hybrid 关键词侧并入的全局 top-N 候选上限 |
 
 ```bash
 # 回填向量（V3 数据快照已带全量向量，一般无需再跑）

@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 from collections.abc import Sequence
 from typing import Any
@@ -57,6 +58,52 @@ _ITEM_FIELDS = (
 
 class SemanticSearchUnavailable(RuntimeError):
     """语义检索无法服务本次请求（无向量 / 模型不可用）→ 调用方应回退 keyword。"""
+
+
+# 文号 / 数字类查询自动走 hybrid（关键词 ∪ 语义 → 重排）：只命中「像文号/编号」的查询，
+# 自然语言长查询继续纯 semantic。规则刻意保守，首选数字与文号标记；无数字的半截文号
+# （国科发 / 财教 / 工信部 …）靠常见中文文号前缀词兜底。
+_DIGIT_RE = re.compile(r"[0-9０-９]")
+_DOC_MARKERS = ("〔", "〕", "号", "函")
+# 文号前缀关键词（可从数据里扩展）：命中文号前缀的查询也走 hybrid。
+DOC_NUMBER_KEYWORDS: tuple[str, ...] = (
+    "国科发",
+    "财教",
+    "工信部",
+    "国办发",
+    "发改财金",
+    "发改能源",
+    "发改价格",
+    "发改环资",
+    "人社部发",
+    "沪科",
+    "沪府发",
+    "沪商规",
+    "鲁科",
+    "琼科",
+    "渝科",
+    "赣科",
+    "赣环固转",
+    "赣医保字",
+    "粤科函",
+    "国科办资",
+)
+
+
+def is_doc_number_query(text: str) -> bool:
+    """文号 / 数字类查询判定：True 时 /v1/search 的 semantic 模式自动改用 hybrid。
+
+    命中任一即 True：含阿拉伯数字（含全角）；含文号标点/标记（〔〕号函）；或包含常见
+    文号前缀关键词。自然语言查询（含无数字的短语）保持纯 semantic。
+    """
+    q = (text or "").strip()
+    if not q:
+        return False
+    if _DIGIT_RE.search(q):
+        return True
+    if any(marker in q for marker in _DOC_MARKERS):
+        return True
+    return any(keyword in q for keyword in DOC_NUMBER_KEYWORDS)
 
 
 def _clip01(value: float) -> float:
@@ -171,6 +218,8 @@ def search_semantic(
     rerank_doc_chars: int = 300,
     rerank_min_score: float = 0.2,
     rerank_enabled: bool = True,
+    hybrid: bool = False,
+    keyword_top: int = 10,
 ) -> dict[str, Any]:
     """Run semantic search and return the same grouped shape as db.search_grouped.
 
@@ -181,18 +230,23 @@ def search_semantic(
         raise ValueError(f"未知排序: {sort}")
     query = search_mod.resolve_query(raw_query, tags)
 
-    def _sem_block(reranked: bool, candidates: int) -> dict[str, Any]:
-        return {
+    mode_name = "hybrid" if hybrid else "semantic"
+
+    def _sem_block(reranked: bool, candidates: int, keyword_candidates: int = 0) -> dict[str, Any]:
+        block: dict[str, Any] = {
             "embedding_model": embedding_model,
             "reranked": reranked,
             "rerank_model": rerank_model or None,
             "candidates": candidates,
         }
+        if hybrid:
+            block["keyword_candidates"] = keyword_candidates
+        return block
 
     if query.is_empty:
         return {
             "query": raw_query,
-            "mode": "semantic",
+            "mode": mode_name,
             "matched_tags": [],
             "terms": [],
             "sort": sort,
@@ -264,6 +318,51 @@ def search_semantic(
         if len(items) > k:
             truncated = True
         selected.extend(items[:k])
+    keyword_added = 0
+    if hybrid:
+        # 关键词侧的候选：db.search_grouped 的结果里按分数取前 keyword_top 个（全局）,
+        # 与语义每类 top-K 并集去重；重排统一决定最终排序。
+        keyword_result = db.search_grouped(
+            conn,
+            raw_query=raw_query,
+            tags=tags,
+            category_order=category_order,
+            categories=categories,
+            sources=sources,
+            industries=industries,
+            published_from=published_from,
+            published_to=published_to,
+            min_relevance=min_relevance,
+            per_category=max(int(per_category), int(keyword_top)),
+            include_body=True,
+            sort="relevance",
+        )
+        kw_items = [it for g in keyword_result["groups"] for it in g["items"]]
+        kw_items.sort(
+            key=lambda it: (
+                -float((it.get("relevance") or {}).get("score", 0.0)),
+                it["article_id"],
+            )
+        )
+        seen_ids = {x["article_id"] for x in selected}
+        keyword_cut = False
+        for it in kw_items:
+            aid = it["article_id"]
+            if aid in seen_ids:
+                continue
+            if keyword_added >= int(keyword_top):
+                keyword_cut = True
+                break
+            x = {name: it.get(name) for name in _ITEM_FIELDS}
+            x["body"] = it.get("body")
+            x["title_norm"] = None
+            x["body_norm"] = None
+            x["_cosine"] = None
+            selected.append(x)
+            seen_ids.add(aid)
+            keyword_added += 1
+        if keyword_cut:
+            truncated = True
 
     reranked = False
     if (
@@ -290,15 +389,19 @@ def search_semantic(
             for x in selected:
                 x.pop("_rerank_score", None)
 
+    if hybrid and selected and not reranked:
+        raise SemanticSearchUnavailable("hybrid 模式需要可用的重排模型")
+
     passed: list[dict[str, Any]] = []
     for x in selected:
-        semantic_score = _clip01(x["_cosine"])
+        cosine = x.get("_cosine")
+        semantic_score = _clip01(cosine) if cosine is not None else None
         if reranked:
             rerank_score = _clip01(x["_rerank_score"])
             final_score = rerank_score
         else:
             rerank_score = None
-            final_score = semantic_score
+            final_score = semantic_score if semantic_score is not None else 0.0
         if final_score < rerank_min_score:
             continue
         x["_final_score"] = final_score
@@ -319,7 +422,9 @@ def search_semantic(
         )
         rel_dict = rel.as_dict()
         rel_dict["score"] = round(x["_final_score"], 4)
-        rel_dict["semantic_score"] = round(x["_semantic_score"], 4)
+        rel_dict["semantic_score"] = (
+            round(x["_semantic_score"], 4) if x["_semantic_score"] is not None else None
+        )
         rel_dict["rerank_score"] = (
             round(x["_rerank_score_out"], 4) if x["_rerank_score_out"] is not None else None
         )
@@ -371,7 +476,7 @@ def search_semantic(
     ]
     return {
         "query": raw_query,
-        "mode": "semantic",
+        "mode": mode_name,
         "matched_tags": list(query.tag_ids),
         "terms": list(query.term_texts),
         "sort": sort,
@@ -389,5 +494,5 @@ def search_semantic(
             published_to=published_to,
             min_relevance=min_relevance,
         ),
-        "semantic": _sem_block(reranked, len(selected)),
+        "semantic": _sem_block(reranked, len(selected), keyword_added),
     }

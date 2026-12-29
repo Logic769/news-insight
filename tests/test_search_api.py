@@ -398,6 +398,6 @@ def test_search_default_without_model_falls_back_to_keyword(client):
 
 def test_search_rejects_unknown_mode(client):
     assert (
-        client.get("/v1/search", params={"q": "申报", "mode": "hybrid"}, headers=HEADERS).status_code
+        client.get("/v1/search", params={"q": "申报", "mode": "vector"}, headers=HEADERS).status_code
         == 422
     )

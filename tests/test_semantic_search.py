@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from app import db
-from app.search_semantic import SemanticSearchUnavailable
+from app.search_semantic import SemanticSearchUnavailable, is_doc_number_query
 from app.search_semantic import search_semantic as run_semantic
 from app.settings import load_settings
 
@@ -309,3 +309,124 @@ def test_api_semantic_falls_back_when_runtime_unavailable(env, monkeypatch):
         data = resp.json()["data"]
         assert data["mode"] == "keyword"
         assert "fallback_reason" in data["semantic"]
+
+
+# ---- 文号/数字类自动 hybrid ----
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["国科发", "第848号", "财教", "工信部", "2026年3月", "2026年度", "GB/T 19001", "2026", "国科发资〔2026〕12号"],
+)
+def test_doc_number_query_detection_true(query):
+    assert is_doc_number_query(query) is True
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["企业研发有什么补贴", "专精特新", "新能源", "AI", "项目申报", "国家重点研发计划", "气象灾害监测预报与应对科技支撑", "小巨人企业奖励"],
+)
+def test_doc_number_query_detection_false(query):
+    assert is_doc_number_query(query) is False
+
+
+def test_hybrid_unions_keyword_and_semantic_then_reranks(env):
+    _, conn = env
+    # 语义侧 top-1 是 s0；a_kw 的余弦为 0（纯语义选不到），但关键词字面命中「第848号」。
+    _add(conn, "s0", vector=(1.0, 0.0), title="企业补贴政策", body="补贴政策正文")
+    _add(conn, "a_kw", vector=(0.0, 1.0), title="关于第848号资金补贴通知", body="第848号文件内容")
+    rt = FakeRuntime(rerank_scores=[0.30, 0.95])
+    out = _run(
+        conn,
+        rt,
+        raw_query="第848号",
+        hybrid=True,
+        rerank_enabled=True,
+        rerank_max_per_category=1,
+        keyword_top=10,
+        rerank_min_score=0.2,
+    )
+    assert out["mode"] == "hybrid"
+    assert out["semantic"]["reranked"] is True
+    assert out["semantic"]["keyword_candidates"] == 1
+    assert out["semantic"]["candidates"] == 2
+    items = [i for g in out["groups"] for i in g["items"]]
+    assert [i["article_id"] for i in items] == ["a_kw", "s0"]
+    assert out["total"] == 2
+    # 关键词侧候选没有 cosine：semantic_score 为 null；rerank_score 为最终分
+    kw_item = next(i for i in items if i["article_id"] == "a_kw")
+    assert kw_item["relevance"]["semantic_score"] is None
+    assert kw_item["relevance"]["rerank_score"] == 0.95
+    assert kw_item["relevance"]["score"] == 0.95
+
+
+def test_hybrid_requires_rerank(env):
+    _, conn = env
+    _add(conn, "s0", vector=(1.0, 0.0))
+    rt = FakeRuntime()  # rerank_available=False
+    with pytest.raises(SemanticSearchUnavailable):
+        _run(conn, rt, raw_query="第848号", hybrid=True, rerank_enabled=True)
+    with pytest.raises(SemanticSearchUnavailable):
+        _run(conn, FakeRuntime(rerank_scores=[0.9]), raw_query="第848号", hybrid=True, rerank_enabled=False)
+
+
+def test_hybrid_keyword_top_caps_and_marks_truncated(env):
+    _, conn = env
+    # 关键词命中 3 篇，但 hybrid keyword_top=1 → 只并入 1 篇，truncated=True
+    for i in range(3):
+        _add(conn, f"k{i}", vector=(0.0, 1.0), title=f"第848号 通知{i}", body="第848号")
+    _add(conn, "s0", vector=(1.0, 0.0), title="补贴政策", body="补贴政策正文")
+    out = _run(
+        conn,
+        FakeRuntime(rerank_scores=[0.9] * 5),
+        raw_query="第848号",
+        hybrid=True,
+        rerank_enabled=True,
+        rerank_max_per_category=1,
+        keyword_top=1,
+    )
+    assert out["mode"] == "hybrid"
+    assert out["semantic"]["keyword_candidates"] == 1
+    assert out["semantic"]["candidates"] == 2
+    assert out["truncated"] is True
+
+
+def test_api_auto_hybrid_for_doc_number_and_semantic_for_natural(env, monkeypatch):
+    """mode=semantic 下文号自动 hybrid；自然语言仍走 semantic（响应 mode 如实）。"""
+    _settings, conn = env
+    _add(conn, "s0", vector=(1.0, 0.0), title="企业补贴政策", body="补贴政策正文")
+    _add(conn, "a_kw", vector=(0.0, 1.0), title="关于第848号资金补贴通知", body="第848号文件内容")
+    monkeypatch.setenv("INSIGHT_API_KEY", "secret")
+    monkeypatch.setenv("LOCAL_EMBED_MODEL", MODEL)
+    monkeypatch.setenv("RERANK_MAX_PER_CATEGORY", "1")
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    app = create_app(load_settings())
+    app.state.model_runtime = FakeRuntime(rerank_scores=[0.9] * 20)
+    with TestClient(app) as client:
+        doc = client.get(
+            "/v1/search",
+            params={"q": "第848号", "mode": "semantic"},
+            headers={"X-API-Key": "secret"},
+        )
+        assert doc.status_code == 200
+        doc_data = doc.json()["data"]
+        assert doc_data["mode"] == "hybrid"
+        assert doc_data["semantic"]["keyword_candidates"] >= 1
+        assert "a_kw" in {i["article_id"] for i in doc_data["groups"][0]["items"]}
+        natural = client.get(
+            "/v1/search",
+            params={"q": "企业补贴", "mode": "semantic"},
+            headers={"X-API-Key": "secret"},
+        )
+        assert natural.status_code == 200
+        assert natural.json()["data"]["mode"] == "semantic"
+        forced = client.get(
+            "/v1/search",
+            params={"q": "企业补贴", "mode": "hybrid"},
+            headers={"X-API-Key": "secret"},
+        )
+        assert forced.status_code == 200
+        assert forced.json()["data"]["mode"] == "hybrid"

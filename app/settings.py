@@ -102,6 +102,8 @@ class Settings:
     rerank_doc_chars: int = field(default_factory=lambda: _env_int_range("RERANK_DOC_CHARS", 300, 1, 100000))
     rerank_min_score: float = field(default_factory=lambda: _env_float("RERANK_MIN_SCORE", 0.2))
     rerank_enabled: bool = field(default_factory=lambda: _env("RERANK_ENABLED", "1").lower() not in ("0", "false", "no"))
+    # 文号/数字类查询自动 hybrid：关键词侧并入的候选上限（全局 top-N）
+    hybrid_keyword_top: int = field(default_factory=lambda: _env_int_range("HYBRID_KEYWORD_TOP", 10, 1, 100))
 
     # --- storage --------------------------------------------------------
     data_dir: Path = field(default_factory=lambda: Path(_env("DATA_DIR", "/app/data")))
