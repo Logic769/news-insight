@@ -1,0 +1,24 @@
+{
+  "packet_version": "wp1-arbiter-1",
+  "record_id": "eval-template-0001",
+  "article_hash": "sha256:14875e0f8c8c98f994acedbf70f65e0841c29daec927f63c0e4f1a8b8ef56759",
+  "source_id": "src-template",
+  "split": "test",
+  "time_band": "near_2026q4",
+  "input": {
+    "title": "【模板占位】非真实样本标题",
+    "body": "【模板占位】非真实样本正文。",
+    "body_html": "<p>【模板占位】非真实样本正文。</p>",
+    "published_at": "2026-01-01T00:00:00+08:00"
+  },
+  "annotator_a": null,
+  "annotator_b": null,
+  "disagreements": [],
+  "arbitration": {
+    "arbitrator_id": null,
+    "resolved_at": null,
+    "labels": null,
+    "disagreements": [],
+    "summary": ""
+  }
+}

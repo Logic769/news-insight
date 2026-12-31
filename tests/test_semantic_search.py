@@ -430,3 +430,28 @@ def test_api_auto_hybrid_for_doc_number_and_semantic_for_natural(env, monkeypatc
         )
         assert forced.status_code == 200
         assert forced.json()["data"]["mode"] == "hybrid"
+
+
+def test_value_filters_switch_between_v2_and_legacy(env):
+    _, conn = env
+    _add(conn, "a1", relevance_score=0.2)
+    _add(conn, "a2", relevance_score=0.9)
+    for aid, score, band in (("a1", 0.9, "high"), ("a2", 0.4, "low")):
+        assert db.save_value_score(
+            conn,
+            article_id=aid,
+            result={
+                "value_score": score, "value_band": band, "category_fit": 0.9,
+                "dimensions": {}, "evidence": {}, "reason": "r", "engine": "llm",
+                "model": "m", "prompt_version": "p", "status": "ok",
+            },
+        )
+    def ids(**kw):
+        out = _run(conn, FakeRuntime(), category_order=("funding_subsidy",), **kw)
+        return [i["article_id"] for g in out["groups"] for i in g["items"]]
+    assert ids(value_band="high", value_active=True) == ["a1"]
+    assert ids(value_band="high", value_active=False) == ["a2"]
+    assert ids(min_relevance=0.8, value_active=True) == ["a1"]
+    assert ids(min_relevance=0.8, value_active=False) == ["a2"]
+    item = _run(conn, FakeRuntime(), value_band="high", value_active=True)["groups"][0]["items"][0]
+    assert item["value_score"] == 0.9 and item["value_band"] == "high"

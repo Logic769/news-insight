@@ -18,6 +18,25 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  supply-chain:
+    name: supply chain (lock + manifest + SBOM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # 只读门禁（stdlib、无 fix）：Dockerfile digest / --require-hashes、requirements.lock
+      # 全量 == + --hash=sha256、MODEL_MANIFEST.json 修订与权重哈希、SBOM 与锁文件绑定。
+      # 锁文件/模型清单变化后必须同步重生成 SBOM（metadata wp10:*_sha256）。
+      - name: Verify supply chain inputs
+        run: python tools/check_supply_chain.py
+
   python-checks:
     name: python ${{ matrix.python-version }}
     runs-on: ubuntu-latest

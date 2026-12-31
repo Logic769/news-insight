@@ -47,12 +47,20 @@ def test_checklist_endpoint(client):
     headers = {"X-API-Key": "secret"}
     assert client.post("/v1/analyze", params={"limit": 4}, headers=headers).status_code == 200
 
-    resp = client.get("/v1/articles/a1f0c3e2b7d94a51/checklist", headers=headers)
-    assert resp.status_code == 200
-    data = resp.json()["data"]
+    # 分析不再自动生成清单：按需 POST 之前 GET 应返回 40402
+    before = client.get("/v1/articles/a1f0c3e2b7d94a51/checklist", headers=headers)
+    assert before.status_code == 404
+    assert before.json()["code"] == 40402
+
+    generated = client.post("/v1/articles/a1f0c3e2b7d94a51/checklist", headers=headers)
+    assert generated.status_code == 200
+    data = generated.json()["data"]
     assert data["article_id"] == "a1f0c3e2b7d94a51"
     assert data["engine"] == "rules"
     assert any("2026-04-20" in item["text"] for item in data["items"])
+    fetched = client.get("/v1/articles/a1f0c3e2b7d94a51/checklist", headers=headers)
+    assert fetched.status_code == 200
+    assert fetched.json()["data"]["items"] == data["items"]
 
     # 非申报文章没有清单，返回 404 而不是空数组；两种 404 用不同错误码区分
     no_checklist = client.get("/v1/articles/c3a2e5f4d9b06c73/checklist", headers=headers)
@@ -67,7 +75,7 @@ def test_checklist_generation_is_idempotent_and_force_regenerates(client):
     headers = {"X-API-Key": "secret"}
     assert client.post("/v1/analyze", params={"limit": 4}, headers=headers).status_code == 200
 
-    first = client.get("/v1/articles/a1f0c3e2b7d94a51/checklist", headers=headers)
+    first = client.post("/v1/articles/a1f0c3e2b7d94a51/checklist", headers=headers)
     assert first.status_code == 200
     first_data = first.json()["data"]
 
@@ -123,6 +131,8 @@ def test_checklist_generation_rechecks_existing_after_acquiring_lock(client, mon
     """锁前读到 None 不代表锁后仍为空：拿到锁后必须再查一次，避免重复调用 LLM。"""
     headers = {"X-API-Key": "secret"}
     assert client.post("/v1/analyze", params={"limit": 4}, headers=headers).status_code == 200
+    seeded = client.post("/v1/articles/a1f0c3e2b7d94a51/checklist", headers=headers)
+    assert seeded.status_code == 200
 
     original_get_checklist = main.db.get_checklist
     calls = {"count": 0}

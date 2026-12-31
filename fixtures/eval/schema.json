@@ -1,0 +1,497 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local.invalid/news-insight/fixtures/eval/schema.json",
+  "title": "news-insight gold 评测记录（gold-1）",
+  "description": "金标准评测记录与 manifest 记录共用同一 schema。仓库内只保存模板/占位记录与哈希，不保存真实文章正文、URL 凭据或密钥；真实正文通过受控本地映射（local_locator）留在仓库外。",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "record_id",
+    "article_hash",
+    "source_id",
+    "split",
+    "stratum",
+    "annotation",
+    "gold",
+    "gold_frozen"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "gold-1"
+    },
+    "record_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{2,63}$"
+    },
+    "article_hash": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "description": "正文/标题标准化后的 SHA-256 内容指纹，用于去重与防切分泄漏"
+    },
+    "source_id": {
+      "type": "string",
+      "pattern": "^src-[a-z0-9-]{4,32}$",
+      "description": "去标识后的来源 ID，不存放真实站点名"
+    },
+    "split": {
+      "enum": [
+        "train",
+        "dev",
+        "test"
+      ],
+      "description": "按来源分组切分；同一 source_id 只能落在一个 split"
+    },
+    "stratum": {
+      "$ref": "#/$defs/stratum"
+    },
+    "local_locator": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "受控本地映射位置（如已脱敏的本地相对路径或私有 ID）；提交到仓库的 manifest 必须为 null"
+    },
+    "annotation": {
+      "$ref": "#/$defs/annotation"
+    },
+    "gold": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/labels"
+        }
+      ],
+      "description": "仲裁冻结后的金标准标签；未标注时为 null"
+    },
+    "gold_frozen": {
+      "type": "boolean"
+    },
+    "notes": {
+      "type": "string"
+    }
+  },
+  "$defs": {
+    "category_id": {
+      "enum": [
+        "project_application",
+        "industry_policy",
+        "talent_application",
+        "enterprise_certification",
+        "funding_subsidy",
+        "other"
+      ]
+    },
+    "industry_id": {
+      "enum": [
+        "next_gen_it",
+        "high_end_equipment",
+        "new_materials",
+        "biomedicine",
+        "new_energy",
+        "energy_saving",
+        "digital_creative",
+        "modern_agriculture",
+        "modern_services",
+        "other"
+      ]
+    },
+    "tag_id": {
+      "enum": [
+        "politics",
+        "policy_release",
+        "economy",
+        "finance",
+        "tech",
+        "ai",
+        "semiconductor",
+        "biomedicine",
+        "new_energy",
+        "carbon",
+        "digital",
+        "education",
+        "health",
+        "livelihood",
+        "society",
+        "law",
+        "international",
+        "military",
+        "sports",
+        "culture",
+        "tourism",
+        "agriculture",
+        "transport",
+        "realestate",
+        "auto",
+        "energy",
+        "environment",
+        "hr_talent",
+        "talent_application",
+        "project_application",
+        "tender",
+        "subsidy",
+        "certification",
+        "standard",
+        "funding",
+        "enterprise_dynamic",
+        "product_launch",
+        "investment",
+        "ipo",
+        "financial_report",
+        "safety",
+        "disaster",
+        "anti_corruption",
+        "public_service",
+        "planning"
+      ]
+    },
+    "stratum": {
+      "type": "object",
+      "required": [
+        "source",
+        "category",
+        "length_bucket",
+        "html_noise",
+        "content_quality"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "type": "string",
+          "pattern": "^src-[a-z0-9-]{4,35}$",
+          "description": "必须与顶层 source_id 一致"
+        },
+        "category": {
+          "$ref": "#/$defs/category_id"
+        },
+        "length_bucket": {
+          "enum": [
+            "short",
+            "medium",
+            "long"
+          ]
+        },
+        "html_noise": {
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        "content_quality": {
+          "enum": [
+            "clean",
+            "noisy",
+            "partial"
+          ]
+        }
+      }
+    },
+    "span": {
+      "type": "object",
+      "required": [
+        "start",
+        "end"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "start": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "field_label": {
+      "type": "object",
+      "required": [
+        "value",
+        "raw_text",
+        "spans",
+        "null_reason"
+      ],
+      "additionalProperties": false,
+      "description": "单个抽取字段的标准值 + 原文证据 + 空值原因。value 为 null 时 null_reason 必须说明是原文没有(absent)、解析失败(parse_failed)还是不适用(not_applicable)；value 非 null 时 null_reason 必须为 null。",
+      "properties": {
+        "value": {
+          "type": [
+            "string",
+            "number",
+            "integer",
+            "boolean",
+            "array",
+            "null"
+          ]
+        },
+        "raw_text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "spans": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/span"
+          }
+        },
+        "null_reason": {
+          "enum": [
+            "absent",
+            "parse_failed",
+            "not_applicable",
+            null
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "value": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "value"
+            ]
+          },
+          "then": {
+            "properties": {
+              "null_reason": {
+                "enum": [
+                  "absent",
+                  "parse_failed",
+                  "not_applicable"
+                ]
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "null_reason": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "labels": {
+      "type": "object",
+      "required": [
+        "clean_body",
+        "category",
+        "industry",
+        "tags",
+        "relevance",
+        "value_band",
+        "extractions"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "clean_body": {
+          "type": "string",
+          "description": "清洗后的正文纯文本（保留中文标点，折叠 HTML 噪声后的文本）"
+        },
+        "category": {
+          "$ref": "#/$defs/category_id"
+        },
+        "industry": {
+          "$ref": "#/$defs/industry_id"
+        },
+        "tags": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/tag_id"
+          }
+        },
+        "relevance": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "文章级业务相关性 0-100 整数，口径见 app/relevance.py 提示词"
+        },
+        "value_band": {
+          "enum": [
+            "high",
+            "medium",
+            "low",
+            null
+          ]
+        },
+        "extractions": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^(project_application|industry_policy|talent_application|enterprise_certification|funding_subsidy)\\.[a-z_]+$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/field_label"
+          },
+          "description": "键为 <schema_id>.<field>，完整字段清单见 app/vocab/schemas/*.json"
+        }
+      }
+    },
+    "annotator_record": {
+      "type": "object",
+      "required": [
+        "annotator_id",
+        "annotated_at",
+        "labels"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "annotator_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "annotated_at": {
+          "type": "string",
+          "minLength": 1
+        },
+        "labels": {
+          "$ref": "#/$defs/labels"
+        }
+      }
+    },
+    "arbitration_record": {
+      "type": "object",
+      "required": [
+        "arbitrator_id",
+        "resolved_at",
+        "labels",
+        "disagreements"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "arbitrator_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "resolved_at": {
+          "type": "string",
+          "minLength": 1
+        },
+        "labels": {
+          "$ref": "#/$defs/labels"
+        },
+        "disagreements": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "summary": {
+          "type": "string"
+        }
+      }
+    },
+    "annotation": {
+      "type": "object",
+      "required": [
+        "status",
+        "annotator_a",
+        "annotator_b",
+        "arbitration"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "enum": [
+            "pending",
+            "annotator_a_done",
+            "annotator_b_done",
+            "arbitrated"
+          ]
+        },
+        "annotator_a": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/annotator_record"
+            }
+          ]
+        },
+        "annotator_b": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/annotator_record"
+            }
+          ]
+        },
+        "arbitration": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/arbitration_record"
+            }
+          ]
+        },
+        "agreement": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/agreement_stats"
+            }
+          ],
+          "description": "可选：双标注一致性统计（由 tools/eval_agreement.py 计算后写入/另存）；未计算时为 null"
+        }
+      }
+    },
+    "agreement_stats": {
+      "type": "object",
+      "required": [
+        "computed_at",
+        "n_records",
+        "fields"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "computed_at": {
+          "type": "string",
+          "minLength": 1
+        },
+        "n_records": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "annotator_a_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "annotator_b_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "fields": {
+          "type": "object",
+          "description": "按字段/类别的 agreement rate 与 Cohen kappa 等统计"
+        }
+      }
+    }
+  }
+}

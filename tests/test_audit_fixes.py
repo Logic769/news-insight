@@ -306,6 +306,12 @@ def test_checklist_post_requires_operator(client):
     finally:
         conn.close()
     token = client.post("/v1/auth/login", json={"username": "u2", "password": "User@12345"}).json()["data"]["token"]
+    # 尚无清单时，普通用户按需生成也要 403
+    generate = client.post(
+        "/v1/articles/a1f0c3e2b7d94a51/checklist",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert generate.status_code == 403
     resp = client.post(
         "/v1/articles/a1f0c3e2b7d94a51/checklist",
         json={"force": True},
@@ -318,6 +324,8 @@ def test_checklist_post_reuses_existing_for_regular_user_without_operator_rights
     """复用已有清单不写库也不调 LLM：普通登录用户默认 POST 应直接返回已有记录。"""
     headers = {"X-API-Key": "secret"}
     client.post("/v1/analyze", params={"limit": 1}, headers=headers)
+    created = client.post("/v1/articles/a1f0c3e2b7d94a51/checklist", headers=headers)
+    assert created.status_code == 200
     existing = client.get("/v1/articles/a1f0c3e2b7d94a51/checklist", headers=headers)
     assert existing.status_code == 200
     settings = client.app.state.settings

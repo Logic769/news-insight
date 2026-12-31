@@ -12,7 +12,8 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
-from app.llm import LLMClient, LLMError
+from app import input_budget, telemetry
+from app.llm import LLMClient, LLMError, LLMPauseError
 from app.settings import Settings
 
 LOG = logging.getLogger("news_insight.relevance")
@@ -28,6 +29,8 @@ RELEVANCE_SYSTEM_PROMPT = """你是企业申报与产业政策情报分析员。
 
 只输出 JSON 对象：{"score": <0-100 的整数>, "reason": "<不超过80字的中文依据>"}。
 不要输出 markdown 代码块或额外说明。"""
+
+RELEVANCE_PROMPT_VERSION = telemetry.prompt_version("relevance", RELEVANCE_SYSTEM_PROMPT)
 
 _CATEGORY_PRIOR = {
     "project_application": 0.95,
@@ -75,6 +78,22 @@ def _rule_score(
     return RelevanceHit(round(score, 4), "rules", reason)
 
 
+def rule_relevance_hit(
+    *,
+    title: str,
+    body: str,
+    category: str = "",
+    category_confidence: float | None = None,
+) -> RelevanceHit:
+    """Public wrapper around the deterministic rule candidate (shadow/rules)."""
+    return _rule_score(
+        title=title,
+        body=body,
+        category=category,
+        category_confidence=category_confidence,
+    )
+
+
 def _parse_llm_score(payload: dict[str, Any]) -> tuple[float, str]:
     raw = payload.get("score")
     if isinstance(raw, bool):
@@ -96,19 +115,38 @@ def score_relevance(
     body: str,
     category: str = "",
     category_confidence: float | None = None,
+    engine_mode: str | None = None,
 ) -> RelevanceHit:
     """一次独立 LLM 调用；失败时退回确定性规则分，绝不让分析流水线中断。"""
+    if engine_mode == "rules":
+        return _rule_score(
+            title=title,
+            body=body,
+            category=category,
+            category_confidence=category_confidence,
+        )
     if llm.available:
-        body_text = (body or "")[: settings.relevance_body_chars]
+        limit = input_budget.stage_char_limit("relevance", settings) or settings.relevance_body_chars
+        prepared = input_budget.prepare_stage_input(
+            settings, "relevance", title=title or "", body=body or "", max_chars=limit
+        )
+        body_text = prepared.text
+        label = (
+            "原文分段选摘（片段标记可回溯原文）"
+            if prepared.method == "segmented"
+            else f"截取前 {limit} 字"
+        )
         user = (
             f"文章标题：{title or ''}\n"
-            f"文章正文（截取前 {settings.relevance_body_chars} 字）：\n{body_text}\n"
+            f"文章正文（{label}）：\n{body_text}\n"
             f"分类提示：{category or '未知'}"
         )
         try:
             payload = llm.chat_json(RELEVANCE_SYSTEM_PROMPT, user, retries=1)
             score, reason = _parse_llm_score(payload)
             return RelevanceHit(score, "llm", reason or "LLM 语义相关性评分")
+        except LLMPauseError:
+            raise
         except (LLMError, ValueError, TypeError, KeyError) as exc:
             LOG.warning("语义相关性 LLM 评分失败，降级规则：%s", exc)
     return _rule_score(

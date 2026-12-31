@@ -1,0 +1,114 @@
+{
+  "schema_version": "insight-model-manifest-1",
+  "generated_at": "2027-01-01",
+  "policy": {
+    "offline_runtime": true,
+    "fail_closed": true,
+    "unlisted_models": "reject",
+    "verification": "LocalModelRuntime.load() verifies every listed file (size + sha256) and model name/revision before fastembed loads; any mismatch makes the runtime unavailable. Docker build runs python -m app verify-models after download-models."
+  },
+  "license_evidence": {
+    "fastembed_version": "0.10.0",
+    "fastembed_metadata": "fastembed/text/onnx_embedding.py: DenseModelDescription(model='BAAI/bge-small-zh-v1.5') license='mit'; fastembed/rerank/cross_encoder/onnx_text_cross_encoder.py: BaseModelDescription(model='BAAI/bge-reranker-base') license='mit'",
+    "upstream_api_checked_at": "2027-01-01",
+    "license_text_in_image": false,
+    "note": "License ids come from fastembed 0.10.0 model metadata and the Hugging Face model API (cardData.license) recorded during WP10; upstream LICENSE/README files are not baked into the image, so this is metadata evidence, not a legal opinion."
+  },
+  "models": {
+    "embed": {
+      "model_name": "BAAI/bge-small-zh-v1.5",
+      "source_repo": "Qdrant/bge-small-zh-v1.5",
+      "source_url": "https://huggingface.co/Qdrant/bge-small-zh-v1.5",
+      "upstream_model": "BAAI/bge-small-zh-v1.5",
+      "upstream_url": "https://huggingface.co/BAAI/bge-small-zh-v1.5",
+      "cache_folder": "models--Qdrant--bge-small-zh-v1.5",
+      "revision": "46fbe35fd4374a00fee7de77dfddaeb6dd6a2c59",
+      "primary_weight": "models--Qdrant--bge-small-zh-v1.5/snapshots/46fbe35fd4374a00fee7de77dfddaeb6dd6a2c59/model_optimized.onnx",
+      "license": {
+        "spdx": "MIT",
+        "evidence": [
+          "fastembed 0.10.0 model metadata declares license='mit' for BAAI/bge-small-zh-v1.5",
+          "Hugging Face API https://huggingface.co/api/models/Qdrant/bge-small-zh-v1.5: sha=46fbe35fd4374a00fee7de77dfddaeb6dd6a2c59 license=mit",
+          "Hugging Face API https://huggingface.co/api/models/BAAI/bge-small-zh-v1.5: sha=7999e1d3359715c523056ef9478215996d62a620 license=mit"
+        ],
+        "upstream_checked_at": "2027-01-01",
+        "license_text_in_image": false
+      },
+      "files": [
+        {
+          "path": "models--Qdrant--bge-small-zh-v1.5/snapshots/46fbe35fd4374a00fee7de77dfddaeb6dd6a2c59/config.json",
+          "size": 739,
+          "sha256": "9088751d39abbf86ec3d19ffca92ad62ad19075f7e59712e6c71217fa125d1d3"
+        },
+        {
+          "path": "models--Qdrant--bge-small-zh-v1.5/snapshots/46fbe35fd4374a00fee7de77dfddaeb6dd6a2c59/model_optimized.onnx",
+          "size": 94781076,
+          "sha256": "1294ea4b6331115a353d81f96b85e8c8d7fdcc284453d5b2fab5b016230aad38"
+        },
+        {
+          "path": "models--Qdrant--bge-small-zh-v1.5/snapshots/46fbe35fd4374a00fee7de77dfddaeb6dd6a2c59/special_tokens_map.json",
+          "size": 125,
+          "sha256": "b6d346be366a7d1d48332dbc9fdf3bf8960b5d879522b7799ddba59e76237ee3"
+        },
+        {
+          "path": "models--Qdrant--bge-small-zh-v1.5/snapshots/46fbe35fd4374a00fee7de77dfddaeb6dd6a2c59/tokenizer.json",
+          "size": 439125,
+          "sha256": "48cea5d44424912a6fd1ea647bf4fe50b55ab8b1e5879c3275f80e339e8fae26"
+        },
+        {
+          "path": "models--Qdrant--bge-small-zh-v1.5/snapshots/46fbe35fd4374a00fee7de77dfddaeb6dd6a2c59/tokenizer_config.json",
+          "size": 367,
+          "sha256": "e6f3b96db926a37d4039995fbf5ad17de158dfb8f6343d607e4dbaad18d75f5a"
+        }
+      ],
+      "dim": 512
+    },
+    "rerank": {
+      "model_name": "BAAI/bge-reranker-base",
+      "source_repo": "BAAI/bge-reranker-base",
+      "source_url": "https://huggingface.co/BAAI/bge-reranker-base",
+      "upstream_model": "BAAI/bge-reranker-base",
+      "upstream_url": "https://huggingface.co/BAAI/bge-reranker-base",
+      "cache_folder": "models--BAAI--bge-reranker-base",
+      "revision": "2cfc18c9415c912f9d8155881c133215df768a70",
+      "primary_weight": "models--BAAI--bge-reranker-base/snapshots/2cfc18c9415c912f9d8155881c133215df768a70/onnx/model.onnx",
+      "license": {
+        "spdx": "MIT",
+        "evidence": [
+          "fastembed 0.10.0 model metadata declares license='mit' for BAAI/bge-reranker-base",
+          "Hugging Face API https://huggingface.co/api/models/BAAI/bge-reranker-base: sha=2cfc18c9415c912f9d8155881c133215df768a70 license=mit",
+          "Hugging Face API https://huggingface.co/api/models/BAAI/bge-reranker-base: sha=2cfc18c9415c912f9d8155881c133215df768a70 license=mit"
+        ],
+        "upstream_checked_at": "2027-01-01",
+        "license_text_in_image": false
+      },
+      "files": [
+        {
+          "path": "models--BAAI--bge-reranker-base/snapshots/2cfc18c9415c912f9d8155881c133215df768a70/config.json",
+          "size": 799,
+          "sha256": "289adf7ada1eb6b4afa7589a48a032d45a076cf2e46dcdb3b4cabc33be14f708"
+        },
+        {
+          "path": "models--BAAI--bge-reranker-base/snapshots/2cfc18c9415c912f9d8155881c133215df768a70/onnx/model.onnx",
+          "size": 1112459588,
+          "sha256": "15b9a8c3da82eddf263df571281166e00e9308fe19d077084b642ebfcaf06d2b"
+        },
+        {
+          "path": "models--BAAI--bge-reranker-base/snapshots/2cfc18c9415c912f9d8155881c133215df768a70/special_tokens_map.json",
+          "size": 279,
+          "sha256": "d5469a60db23249c7f8945013d78df30b44b6bf686c6bb4740f4223f77b1b535"
+        },
+        {
+          "path": "models--BAAI--bge-reranker-base/snapshots/2cfc18c9415c912f9d8155881c133215df768a70/tokenizer.json",
+          "size": 17098107,
+          "sha256": "9eb652ac4e40cc093272bbbe0f55d521cf67570060227109b5cdc20945a4489e"
+        },
+        {
+          "path": "models--BAAI--bge-reranker-base/snapshots/2cfc18c9415c912f9d8155881c133215df768a70/tokenizer_config.json",
+          "size": 443,
+          "sha256": "a1d6bc8734a6f635dc158508bef000f8e2e5a759c7d92f984b2c86e5ff53425b"
+        }
+      ]
+    }
+  }
+}

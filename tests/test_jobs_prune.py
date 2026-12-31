@@ -143,6 +143,13 @@ def test_prune_dry_run_then_delete_all_derived_tables(settings):
     analyze_batch(settings, limit=1)
     conn = db.connect(settings.db_path)
     try:
+        article_id = conn.execute("SELECT article_id FROM analyzed_articles LIMIT 1").fetchone()[0]
+        db.save_checklist(
+            conn,
+            article_id=article_id,
+            engine="rules",
+            items=[{"text": "核对申报资格", "basis": "suggested", "source_text": ""}],
+        )
         conn.execute("UPDATE analyzed_articles SET analyzed_at = '2000-01-01 00:00:00'")
         conn.commit()
         before = conn.execute("SELECT COUNT(*) FROM analyzed_articles").fetchone()[0]

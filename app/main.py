@@ -7,11 +7,16 @@ query extracted facts (the "project application deadline" example).
 from __future__ import annotations
 
 import hashlib
+import ipaddress
+import json
 import logging
+import secrets
 import sqlite3
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Annotated, Literal
+from functools import lru_cache
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -20,9 +25,31 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from app import __version__, accounts, auth, checklist_service, db, recommend, search_semantic, wire
+from app import (
+    __version__,
+    accounts,
+    analysis_contract,
+    auth,
+    backfill_embeddings,
+    batch_api,
+    checklist_service,
+    db,
+    idempotency,
+    recommend,
+    search_semantic,
+    telemetry,
+    wire,
+)
+from app import ingest as ingest_mod
+from app import readiness as readiness_mod
 from app.extraction import load_schemas
-from app.jobs import ANALYZE_LOCK, JobManager, JobQueueFull  # noqa: F401 - ANALYZE_LOCK re-exported for callers/tests
+from app.jobs import (  # noqa: F401 - ANALYZE_LOCK re-exported for callers/tests
+    ANALYZE_LOCK,
+    JobManager,
+    JobQueueFull,
+    job_recovery_view,
+)
+from app.llm import LLMPauseError
 from app.lockfile import ProcessFileLock
 from app.model_runtime import build_model_runtime, set_active_runtime
 from app.news_client import NewsClient, UpstreamError
@@ -43,6 +70,259 @@ LOGIN_MAX_FAILURES_PER_IP_TOTAL = 120
 # 相关度排序要在 Python 里用用户画像算完再切页，因此只能对固定候选池排序。
 # 超过这个窗口必须显式报错，不能像以前那样返回空页却仍报真实 total。
 RELEVANCE_CANDIDATE_LIMIT = 2000
+_VALUE_BANDS = ("high", "medium", "low")
+
+
+@lru_cache(maxsize=16)
+def _trusted_proxy_networks(
+    entries: tuple[str, ...],
+) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    """Parse explicit trusted proxy IP/CIDR entries; ignore malformed ones."""
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for raw in entries or ():
+        text = str(raw).strip()
+        if not text:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(text, strict=False))
+        except ValueError:
+            LOG.warning("忽略非法可信代理配置项（应为 IP 或 CIDR）")
+    return tuple(networks)
+
+
+def _normalize_client_ip(value: Any) -> str | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if text.startswith("[") and "]" in text:
+        text = text[1 : text.find("]")]
+    elif text.count(":") == 1 and "." in text:
+        host, port = text.rsplit(":", 1)
+        if port.isdigit():
+            text = host
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return str(address.ipv4_mapped)
+    return address.compressed
+
+
+def _ip_is_trusted(ip: str, networks: tuple[Any, ...]) -> bool:
+    try:
+        address = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(address in network for network in networks)
+
+
+def _parse_forwarded_ips(header: str) -> list[str] | None:
+    """Parse an X-Forwarded-For chain; return None when any entry is malformed."""
+    result: list[str] = []
+    for raw in header.split(","):
+        token = raw.strip()
+        if not token:
+            continue
+        normalized = _normalize_client_ip(token)
+        if normalized is None:
+            return None
+        result.append(normalized)
+    return result
+
+
+def _resolve_client_ip(peer: str, headers: Any, trusted_entries: tuple[str, ...]) -> str:
+    """Resolve the real client IP only when the socket peer is a trusted proxy.
+
+    Default (empty allow-list) trusts request.client.host only. For a trusted
+    peer, X-Forwarded-For is walked right-to-left skipping trusted proxies so a
+    client-supplied left-hand entry cannot spoof its address; X-Real-IP is a
+    fallback when the forwarded chain is absent/malformed.
+    """
+    peer_norm = _normalize_client_ip(peer)
+    peer_key = peer_norm or str(peer or "")
+    networks = _trusted_proxy_networks(tuple(trusted_entries or ()))
+    if not peer_norm or not networks or not _ip_is_trusted(peer_norm, networks):
+        return peer_key
+    try:
+        forwarded = headers.get("x-forwarded-for") if headers is not None else None
+    except Exception:
+        forwarded = None
+    if forwarded:
+        chain = _parse_forwarded_ips(str(forwarded))
+        if chain:
+            for candidate in reversed(chain):
+                if _ip_is_trusted(candidate, networks):
+                    continue
+                return candidate
+            return chain[0]
+    try:
+        real_ip = headers.get("x-real-ip") if headers is not None else None
+    except Exception:
+        real_ip = None
+    if real_ip:
+        normalized = _normalize_client_ip(str(real_ip))
+        if normalized:
+            return normalized
+    return peer_key
+
+
+def _sanitize_validation_details(errors: Any) -> list[dict[str, Any]]:
+    """Whitelist Pydantic errors to loc/type/msg and hide sensitive field values."""
+    details: list[dict[str, Any]] = []
+    for item in errors or ():
+        if not isinstance(item, dict):
+            continue
+        raw_loc = item.get("loc") or ()
+        loc_items = list(raw_loc) if isinstance(raw_loc, (list, tuple)) else [raw_loc]
+        sensitive = False
+        loc: list[str] = []
+        for part in loc_items:
+            name = str(part)
+            if telemetry.is_sensitive_field_name(name):
+                sensitive = True
+                loc.append("<redacted>")
+            else:
+                loc.append(name)
+        raw_type = telemetry.redact_text(item.get("type") or "value_error", max_chars=64)
+        if sensitive:
+            msg = "敏感字段校验失败"
+        else:
+            msg = telemetry.redact_text(item.get("msg") or "", max_chars=300)
+            raw_input = item.get("input")
+            if isinstance(raw_input, (str, int, float)) and not isinstance(raw_input, bool):
+                token = str(raw_input)
+                if len(token) >= 3 and token in msg:
+                    msg = msg.replace(token, "<redacted>")
+        details.append({"loc": loc, "type": raw_type, "msg": msg})
+    return details
+
+class _BodyLimitExceeded(Exception):
+    pass
+
+
+class _BodyLimitMiddleware:
+    """ASGI 层请求体上限：解析前累计字节，超限直接回 413 统一错误体。
+
+    同时检查 Content-Length（快速拒绝）与 chunked 流式 body。超限响应在
+    ASGI 层直接发出并丢弃下游后续输出，避免 FastAPI body 解析把异常映射成
+    400/500，也避免 ingest 异步流把异常包成 ExceptionGroup。
+    """
+
+    def __init__(self, app: Any, max_bytes: int) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    @staticmethod
+    async def _send_413(send: Any) -> None:
+        body = json.dumps(
+            {"error": {"code": 413, "message": "请求体过大"}}, ensure_ascii=False
+        ).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 413,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        limit = self.max_bytes
+        for key, value in scope.get("headers") or []:
+            if key.lower() == b"content-length":
+                try:
+                    if int(value.decode("latin-1").strip()) > limit:
+                        await self._send_413(send)
+                        return
+                except ValueError:
+                    pass
+                break
+        rejected = False
+        received = 0
+
+        async def limited_receive() -> Any:
+            nonlocal received, rejected
+            message = await receive()
+            if message.get("type") == "http.request":
+                received += len(message.get("body") or b"")
+                if received > limit and not rejected:
+                    rejected = True
+                    await self._send_413(send)
+                    raise _BodyLimitExceeded()
+            return message
+
+        async def guarded_send(message: Any) -> None:
+            # 已判定超限后，下游被中止前可能尝试写自己的错误/响应，全部丢弃。
+            if rejected:
+                return
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, guarded_send)
+        except _BodyLimitExceeded:
+            return
+        except BaseException:
+            if rejected:
+                return
+            raise
+
+
+
+
+def _llm_pause_http(exc: LLMPauseError) -> HTTPException:
+    reason = str(getattr(exc, "reason", "") or "")
+    if not reason or not all(ch.isalnum() or ch == "_" for ch in reason):
+        reason = ""
+    if getattr(exc, "status", "") == "budget_rejected" or reason.startswith("budget_"):
+        detail = "LLM 预算保护已阻止请求" + (f"（{reason}）" if reason else "")
+    else:
+        detail = "LLM 供应商熔断已开启，已阻止请求"
+    return wire.http_error(
+        503,
+        detail,
+        code="llm_paused",
+        retryable=True,
+        retry_after_seconds=60,
+    )
+
+
+def _safe_job(job: dict | None, settings: Settings) -> dict | None:
+    if not isinstance(job, dict):
+        return job
+    recovery = job_recovery_view(job, settings)
+    out = {**job, "recovery": recovery}
+    if out.get("error"):
+        out["error"] = telemetry.sanitize_stored_error(out["error"], settings)
+    return out
+
+
+def _validate_value_band(value: str | None) -> str | None:
+    if value is None:
+        return None
+    band = value.strip().lower()
+    if not band:
+        return None
+    if band not in _VALUE_BANDS:
+        raise HTTPException(
+            status_code=422, detail=f"未知价值档位: {value}（可选 high / medium / low）"
+        )
+    return band
+
+
+def _shape_search_result(result: dict, *, value_active: bool) -> None:
+    """搜索 groups[].items 按激活口径整形；不动 item.relevance（查询匹配分）。"""
+    for group in result.get("groups") or []:
+        if isinstance(group, dict):
+            items = group.get("items")
+            if isinstance(items, list):
+                db.shape_value_rows(items, value_active=value_active)
 
 
 def _split_multi(
@@ -187,18 +467,55 @@ def _write_failure(exc: sqlite3.OperationalError) -> HTTPException | None:
     """
     message = str(exc).lower()
     if "readonly" in message or "read-only" in message:
-        return HTTPException(
-            status_code=503,
-            detail="当前实例以只读方式运行，暂不支持写入",
-            headers={"Retry-After": "60"},
+        return wire.http_error(
+            503,
+            "当前实例以只读方式运行，暂不支持写入",
+            code="db_readonly",
+            retryable=False,
+            retry_after_seconds=60,
         )
     if "locked" in message or "busy" in message:
-        return HTTPException(
-            status_code=503,
-            detail="数据库繁忙，请稍后重试",
-            headers={"Retry-After": "1"},
+        return wire.http_error(
+            503,
+            "数据库繁忙，请稍后重试",
+            code="db_busy",
+            retryable=True,
+            retry_after_seconds=1,
         )
     return None
+
+
+def _page_meta(
+    *,
+    total: int,
+    count: int,
+    limit: int,
+    offset: int = 0,
+    total_scope: str = "exact",
+    has_more: bool | None = None,
+    as_of: str | None = None,
+    extra: dict[str, Any] | None = None,
+    include_legacy_count_key: bool = False,
+) -> dict[str, Any]:
+    """WP9 分页 meta：total/count/limit/offset/has_more/total_scope(+as_of)。"""
+    if has_more is None:
+        has_more = (offset + count < total) if total_scope == "exact" else True
+    meta: dict[str, Any] = {
+        "total": int(total),
+        "count": int(count),
+        "limit": int(limit),
+        "offset": int(offset),
+        "has_more": bool(has_more),
+        "total_scope": total_scope,
+    }
+    if include_legacy_count_key:
+        # 旧客户端读取的 `returned` 字段继续保留，与新 `count` 同值。
+        meta["returned"] = int(count)
+    if as_of:
+        meta["as_of"] = as_of
+    if extra:
+        meta.update(extra)
+    return meta
 
 
 class AnalyzeJobRequest(BaseModel):
@@ -243,6 +560,10 @@ class ProfileUpdateRequest(BaseModel):
 
 class FavoriteRequest(BaseModel):
     article_id: str = Field(min_length=1, max_length=128)
+
+
+class BatchDeleteRequest(BaseModel):
+    article_ids: list[str]
 
 
 class HistoryRequest(BaseModel):
@@ -353,7 +674,26 @@ async def lifespan(app: FastAPI):
         LOG.exception("初始化本地模型运行时失败（语义检索将回退 keyword）")
         app.state.model_runtime = None
         set_active_runtime(None)
+    worker_pool = None
+    if settings.stage_queue_mode == "worker":
+        try:
+            from app.stage_worker import StageWorkerPool
+
+            worker_pool = StageWorkerPool(settings)
+            worker_pool.start()
+            app.state.stage_worker = worker_pool
+            LOG.info("阶段队列 worker 已启动（并发=%d）", settings.stage_worker_concurrency)
+        except Exception:
+            LOG.exception("启动阶段队列 worker 失败（不影响 API 启动）")
+            worker_pool = None
+            app.state.stage_worker = None
     yield
+    if worker_pool is not None:
+        try:
+            worker_pool.stop()
+        except Exception:
+            LOG.exception("停止阶段队列 worker 失败")
+    app.state.stage_worker = None
     set_active_runtime(None)
     manager.shutdown()
 
@@ -371,6 +711,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # 而让先创建的 app 锁到别的目录。同一 data_dir 的不同实例仍通过文件锁互斥。
     app.state.analyze_lock = ProcessFileLock(data_dir=app.state.settings.data_dir)
     app.state.model_runtime = None
+    health_metrics_at = 0.0
+    health_metrics_value: dict[str, Any] | None = None
+    health_embedding_value: dict[str, Any] | None = None
+    _health_metrics_ttl = 30.0
 
     @app.middleware("http")
     async def auth_middleware(request: Request, call_next):
@@ -409,19 +753,47 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if cross_site:
                 return JSONResponse(
                     status_code=403,
-                    content={"error": {"code": 403, "message": "不允许跨站请求"}},
+                    content={"error": {"code": "permission", "message": "不允许跨站请求"}},
                 )
+        def _api_key_ok(candidate: str) -> bool:
+            expected = s.api_key or ""
+            if not expected or not candidate:
+                return False
+            # compare_digest(str, str) raises TypeError for non-ASCII input;
+            # compare UTF-8 bytes so an invalid header can never become a 500.
+            return secrets.compare_digest(
+                candidate.encode("utf-8", "surrogatepass"),
+                expected.encode("utf-8", "surrogatepass"),
+            )
+
+        raw_authorization = request.headers.get("authorization") or ""
+        bearer_present = raw_authorization.strip().lower().startswith("bearer")
         token = auth.token_from_headers(request.headers)
-        if token and not (s.api_key and token == s.api_key):
-            try:
-                user = await run_in_threadpool(auth.resolve_session, s, token)
-            except sqlite3.OperationalError as exc:
-                LOG.warning("会话查询失败：%s", exc)
-                return JSONResponse(
-                    status_code=503,
-                    content={"error": {"code": 503, "message": "数据库繁忙，请稍后重试"}},
-                    headers={"Retry-After": "1"},
-                )
+        if bearer_present:
+            # 服务级 key 可以沿用 Bearer 写法（旧客户端兼容），其余 Bearer
+            # 必须是有效用户会话；无效/过期 Bearer 直接 401，绝不回落到
+            # X-API-Key 或匿名身份。
+            if _api_key_ok(token):
+                request.state.auth_kind = "api_key"
+                return await call_next(request)
+            user = None
+            if token:
+                try:
+                    user = await run_in_threadpool(auth.resolve_session, s, token)
+                except sqlite3.OperationalError as exc:
+                    LOG.warning("会话查询失败：%s", exc)
+                    return JSONResponse(
+                        status_code=503,
+                        content={
+                            "error": {
+                                "code": "db_busy",
+                                "message": "数据库繁忙，请稍后重试",
+                                "retryable": True,
+                                "retry_after_seconds": 1,
+                            }
+                        },
+                        headers={"Retry-After": "1"},
+                    )
             if user is not None:
                 request.state.user = user
                 request.state.token = token
@@ -429,32 +801,85 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if user.get("must_change_password") and path not in _MUST_CHANGE_ALLOWED:
                     return JSONResponse(
                         status_code=403,
-                        content={"error": {"code": 403, "message": "请先修改初始密码"}},
+                        content={"error": {"code": "permission", "message": "请先修改初始密码"}},
                     )
                 return await call_next(request)
+            return JSONResponse(
+                status_code=401,
+                content={"error": {"code": "unauthorized", "message": "未登录或登录已过期"}},
+                headers={"WWW-Authenticate": "Bearer"},
+            )
         provided = request.headers.get("x-api-key") or ""
-        if not provided and token:
-            provided = token
-        if s.api_key and provided == s.api_key:
+        if _api_key_ok(provided):
             request.state.auth_kind = "api_key"
             return await call_next(request)
         if not (s.api_key or s.require_auth):
             return await call_next(request)
         return JSONResponse(
             status_code=401,
-            content={"error": {"code": 401, "message": "未登录或登录已过期"}},
+            content={"error": {"code": "unauthorized", "message": "未登录或登录已过期"}},
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    @app.get("/health")
-    def health() -> dict:
-        s: Settings = app.state.settings
+    # 全局请求体上限（8MiB）：ASGI 层解析前累计字节，Content-Length 快拒 +
+    # chunked 流式计数；超限统一 413（/v1/* 由 wire 中间件包成统一信封）。
+    app.add_middleware(
+        _BodyLimitMiddleware,
+        max_bytes=ingest_mod.effective_max_body_bytes(app.state.settings),
+    )
+
+    def _health_ping(s: Settings) -> None:
         conn = connect(s)
         try:
             conn.execute("SELECT 1 FROM analyzed_articles LIMIT 1").fetchone()
         finally:
             conn.close()
-        # 不回显 news_base_url：健康检查无需鉴权，内网地址不该从这里漏出去
+
+    def _health_details(s: Settings) -> dict[str, Any]:
+        nonlocal health_metrics_at, health_metrics_value, health_embedding_value
+        now_mono = time.monotonic()
+        if health_metrics_value is None or now_mono - health_metrics_at >= _health_metrics_ttl:
+            conn = connect(s)
+            try:
+                conn.execute("SELECT 1 FROM analyzed_articles LIMIT 1").fetchone()
+                metrics = telemetry.collect_llm_stats(conn, s, hours=24)
+                embedding = backfill_embeddings.embedding_health(
+                    s,
+                    conn=conn,
+                    runtime=getattr(app.state, "model_runtime", None),
+                    lightweight=True,
+                )
+            finally:
+                conn.close()
+            health_metrics_at = now_mono
+            health_metrics_value = metrics
+            health_embedding_value = embedding
+        else:
+            # 即使命中聚合缓存也保留轻量存活探测，数据库不可达时仍如实报错。
+            _health_ping(s)
+            metrics = health_metrics_value
+            embedding = health_embedding_value or {}
+        return {
+            "status": "ok",
+            "version": __version__,
+            "llm_enabled": s.llm_enabled and s.news_source_mode != "demo",
+            "llm_kill_switch": s.llm_kill_switch,
+            "news_source_mode": s.news_source_mode,
+            "auth_enabled": bool(s.api_key or s.require_auth),
+            "llm_metrics": metrics,
+            "embedding": embedding,
+            "stage_runtime": readiness_mod.operational_summary(s),
+        }
+
+    @app.get("/health")
+    def health() -> dict:
+        """Anonymous liveness: only minimal non-sensitive health fields.
+
+        Detailed LLM/embedding/cost/provider metrics live behind the
+        authenticated ``/v1/health/details`` endpoint (or /v1/stats/*).
+        """
+        s: Settings = app.state.settings
+        _health_ping(s)
         return {
             "status": "ok",
             "version": __version__,
@@ -467,7 +892,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def _current_user(request: Request) -> dict:
         user = getattr(request.state, "user", None)
         if user is None:
-            raise HTTPException(status_code=401, detail="请先登录")
+            raise wire.http_error(401, "请先登录", code="unauthorized", retryable=False)
         return user
 
     def _notification_reader(request: Request, *, write: bool = False) -> dict | None:
@@ -483,7 +908,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if getattr(request.state, "auth_kind", "") == "api_key":
             return None
         if write:
-            raise HTTPException(status_code=401, detail="请先登录")
+            raise wire.http_error(401, "请先登录", code="unauthorized", retryable=False)
         return None
 
     def _require_admin(request: Request) -> dict | None:
@@ -492,7 +917,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return None
         user = _current_user(request)
         if user.get("role") != "admin":
-            raise HTTPException(status_code=403, detail="需要管理员权限")
+            raise wire.http_error(403, "需要管理员权限", code="permission", retryable=False)
         return user
 
     def _require_operator(request: Request) -> None:
@@ -505,13 +930,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         s: Settings = app.state.settings
         if not (s.api_key or s.require_auth):
             return
-        raise HTTPException(
-            status_code=401 if user is None else 403,
-            detail="请先登录" if user is None else "需要管理员权限",
+        raise wire.http_error(
+            401 if user is None else 403,
+            "请先登录" if user is None else "需要管理员权限",
+            code="unauthorized" if user is None else "permission",
+            retryable=False,
         )
 
+    def _require_service(request: Request) -> None:
+        """服务级入口（incident ingest）：只接受服务 API key（无鉴权本地模式除外）。"""
+        kind = getattr(request.state, "auth_kind", "")
+        if kind == "api_key":
+            return
+        s: Settings = app.state.settings
+        if not (s.api_key or s.require_auth):
+            return
+        raise wire.http_error(
+            403 if kind == "user" else 401,
+            "需要服务级 API Key",
+            code="permission" if kind == "user" else "unauthorized",
+            retryable=False,
+        )
+
+    @app.get("/v1/health/details")
+    def health_details(request: Request) -> dict:
+        """Authenticated operational health detail (same shape as legacy /health)."""
+        _require_operator(request)
+        return {"data": _health_details(app.state.settings)}
+
     def _client_ip(request: Request) -> str:
-        return request.client.host if request.client is not None else ""
+        s: Settings = app.state.settings
+        peer = request.client.host if request.client is not None else ""
+        return _resolve_client_ip(peer, request.headers, s.trusted_proxy_ips)
 
     def _upstream_status(exc: UpstreamError, *, default: int = 502) -> int:
         """把爬虫的 4xx 原样传回，只有网络/5xx 才折成 502。
@@ -523,6 +973,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if code in (400, 404, 409, 422):
             return code
         return default
+
+    def _upstream_http_error(exc: UpstreamError, message: str) -> HTTPException:
+        status = _upstream_status(exc)
+        code = {
+            400: "bad_request",
+            404: "not_found",
+            409: "conflict",
+            422: "validation_error",
+        }.get(status, "upstream_error")
+        return wire.http_error(
+            status,
+            message,
+            code=code,
+            retryable=status >= 500,
+        )
 
     def _audit(
         request: Request,
@@ -575,7 +1040,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 recent_failures >= LOGIN_MAX_FAILURES_PER_IP
                 or recent_total >= LOGIN_MAX_FAILURES_PER_IP_TOTAL
             ):
-                raise HTTPException(status_code=429, detail="登录尝试过于频繁，请稍后再试")
+                raise wire.http_error(429, "登录尝试过于频繁，请稍后再试", code="rate_limited", retryable=False)
             user = accounts.get_user_by_username(conn, username)
             if user is None:
                 # Run the same PBKDF2 work as a known username so response time
@@ -594,7 +1059,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     detail="unknown username",
                     ip=ip,
                 )
-                raise HTTPException(status_code=401, detail="用户名或密码错误")
+                raise wire.http_error(401, "用户名或密码错误", code="unauthorized", retryable=False)
             now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             locked_until = user.get("locked_until")
             is_locked = bool(locked_until and str(locked_until) > now)
@@ -616,7 +1081,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         detail="locked account",
                         ip=ip,
                     )
-                    raise HTTPException(status_code=401, detail="用户名或密码错误")
+                    raise wire.http_error(401, "用户名或密码错误", code="unauthorized", retryable=False)
                 attempts, _locked = accounts.record_login_failure(
                     conn,
                     int(user["id"]),
@@ -633,11 +1098,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
                 # Wrong passwords and locked accounts both return the same
                 # generic 401, so the response never reveals account state.
-                raise HTTPException(status_code=401, detail="用户名或密码错误")
+                raise wire.http_error(401, "用户名或密码错误", code="unauthorized", retryable=False)
             if is_locked:
                 # Same generic response as wrong password/unknown user: do not
                 # expose account status or whether the password matched.
-                raise HTTPException(status_code=401, detail="用户名或密码错误")
+                raise wire.http_error(401, "用户名或密码错误", code="unauthorized", retryable=False)
             if user.get("status") != "active":
                 accounts.log_operation(
                     conn,
@@ -647,7 +1112,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     detail="disabled account",
                     ip=ip,
                 )
-                raise HTTPException(status_code=401, detail="用户名或密码错误")
+                raise wire.http_error(401, "用户名或密码错误", code="unauthorized", retryable=False)
             accounts.record_login_success(conn, int(user["id"]))
             token, expires_at = auth.issue_session(s, conn, int(user["id"]))
             accounts.log_operation(
@@ -686,26 +1151,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"data": {"logged_out": True}}
 
     @app.post("/v1/auth/password")
-    def auth_change_password(payload: PasswordChangeRequest, request: Request) -> dict:
+    def auth_change_password(payload: PasswordChangeRequest, request: Request):
         s: Settings = app.state.settings
         user = _current_user(request)
-        if payload.current_password == payload.new_password:
-            raise HTTPException(status_code=400, detail="新密码不能与原密码相同")
-        policy_error = auth.password_policy_error(payload.new_password)
-        if policy_error:
-            raise HTTPException(status_code=400, detail=policy_error)
+        ctx = idempotency.build_context(
+            request,
+            s,
+            route="/v1/auth/password",
+            payload=payload.model_dump(mode="json"),
+        )
         conn = _write_conn(s)
+        body: dict[str, Any] | None = None
         try:
+            conn.execute("BEGIN IMMEDIATE")
+            if ctx is not None:
+                hit = idempotency.lookup(conn, ctx)
+                if hit is not None:
+                    conn.rollback()
+                    return idempotency.replay_response(hit)
+            if payload.current_password == payload.new_password:
+                raise wire.http_error(
+                    400, "新密码不能与原密码相同", code="bad_request", retryable=False
+                )
+            policy_error = auth.password_policy_error(payload.new_password)
+            if policy_error:
+                raise wire.http_error(400, policy_error, code="bad_request", retryable=False)
             fresh = accounts.get_user(conn, int(user["id"]), include_secret=True)
             if fresh is None:
-                raise HTTPException(status_code=404, detail="用户不存在")
+                raise wire.http_error(404, "用户不存在", code="not_found", retryable=False)
             if not auth.verify_password(
                 payload.current_password,
                 salt=str(fresh["password_salt"]),
                 expected_hash=str(fresh["password_hash"]),
                 iterations=int(fresh["password_iterations"]),
             ):
-                raise HTTPException(status_code=400, detail="原密码不正确")
+                raise wire.http_error(400, "原密码不正确", code="bad_request", retryable=False)
             digest, salt, iterations = auth.hash_password(payload.new_password)
             accounts.update_user_password(
                 conn,
@@ -723,9 +1203,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     conn, int(user["id"]), except_token_hash=token_hash, commit=False
                 )
             _audit(request, conn, "auth.password_change", target=str(user["id"]))
+            if ctx is not None:
+                body = wire.success_body({"data": {"changed": True}})
+                idempotency.store(conn, ctx, status_code=200, body=body)
             conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
         finally:
             conn.close()
+        if body is not None:
+            return JSONResponse(status_code=200, content=body)
         return {"data": {"changed": True}}
 
     # ------------------------------------------------------------ personal
@@ -743,7 +1232,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 commit=False,
             )
             if updated is None:
-                raise HTTPException(status_code=404, detail="用户不存在")
+                raise wire.http_error(404, "用户不存在", code="not_found", retryable=False)
             _audit(request, conn, "profile.update", target=str(user["id"]))
             conn.commit()
             return {"data": accounts.public_user(updated)}
@@ -767,7 +1256,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             conn.close()
         return {
             "data": items,
-            "meta": {"total": total, "returned": len(items), "limit": limit, "offset": offset},
+            "meta": _page_meta(
+                total=total,
+                count=len(items),
+                limit=limit,
+                offset=offset,
+                as_of=analysis_contract.format_utc(),
+                include_legacy_count_key=True,
+            ),
         }
 
     @app.post("/v1/me/favorites")
@@ -777,7 +1273,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         conn = _write_conn(s)
         try:
             if db.get_article(conn, payload.article_id) is None:
-                raise HTTPException(status_code=404, detail="未找到该文章")
+                raise wire.http_error(
+                    404, "未找到该文章", code="article_not_found", retryable=False
+                )
             created = accounts.add_favorite(
                 conn, user_id=int(user["id"]), article_id=payload.article_id
             )
@@ -802,6 +1300,79 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             conn.close()
         return {"data": {"article_id": article_id, "favorite": False, "removed": removed}}
 
+    @app.post("/v1/me/favorites/batch-delete")
+    def batch_delete_favorites(payload: BatchDeleteRequest, request: Request):
+        """WP9：单事务批量删除当前用户的收藏，支持 Idempotency-Key 重放。"""
+        s: Settings = app.state.settings
+        user = _current_user(request)
+        user_id = int(user["id"])
+        unique_ids = batch_api.normalize_article_ids(payload.article_ids)
+        ctx = idempotency.build_context(
+            request,
+            s,
+            route="/v1/me/favorites/batch-delete",
+            payload=payload.model_dump(mode="json"),
+        )
+        valid_ids = [item for item in unique_ids if batch_api.is_valid_article_id(item)]
+        conn = _write_conn(s)
+        body: dict[str, Any] | None = None
+        data: dict[str, Any] | None = None
+        meta: dict[str, Any] | None = None
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if ctx is not None:
+                hit = idempotency.lookup(conn, ctx)
+                if hit is not None:
+                    conn.rollback()
+                    return idempotency.replay_response(hit, mark_replay_in_data=True)
+            existing = accounts.existing_favorites(
+                conn, user_id=user_id, article_ids=valid_ids
+            )
+            removed = accounts.delete_favorites(
+                conn, user_id=user_id, article_ids=valid_ids
+            )
+            if removed != len(existing):
+                raise RuntimeError("收藏批量删除计数不一致")
+            favorite_total = accounts.count_favorites(conn, user_id=user_id)
+            results = batch_api.build_results(unique_ids, existing)
+            removed_count = sum(1 for item in results if item["removed"])
+            if removed_count != removed:
+                raise RuntimeError("收藏批量删除结果计数不一致")
+            data = {
+                "requested_count": len(payload.article_ids),
+                "unique_count": len(unique_ids),
+                "removed_count": removed_count,
+                "not_removed_count": len(unique_ids) - removed_count,
+                "failed_count": 0,
+                "favorite_total": favorite_total,
+                "idempotent_replay": False,
+                "results": results,
+            }
+            meta = {"favorite_total": favorite_total, "count": len(results)}
+            _audit(
+                request,
+                conn,
+                "favorite.batch_remove",
+                target=f"count={removed_count}",
+                detail=(
+                    f"requested={len(payload.article_ids)},"
+                    f"unique={len(unique_ids)},removed={removed_count}"
+                ),
+            )
+            body = wire.success_body({"data": data, "meta": meta})
+            if ctx is not None:
+                idempotency.store(conn, ctx, status_code=200, body=body)
+            conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+        if body is not None:
+            return JSONResponse(status_code=200, content=body)
+        return {"data": data, "meta": meta}
+
     @app.get("/v1/me/history")
     def my_history(
         request: Request,
@@ -819,7 +1390,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             conn.close()
         return {
             "data": items,
-            "meta": {"total": total, "returned": len(items), "limit": limit, "offset": offset},
+            "meta": _page_meta(
+                total=total,
+                count=len(items),
+                limit=limit,
+                offset=offset,
+                as_of=analysis_contract.format_utc(),
+                include_legacy_count_key=True,
+            ),
         }
 
     @app.post("/v1/me/history")
@@ -829,7 +1407,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         conn = _write_conn(s)
         try:
             if db.get_article(conn, payload.article_id) is None:
-                raise HTTPException(status_code=404, detail="未找到该文章")
+                raise wire.http_error(
+                    404, "未找到该文章", code="article_not_found", retryable=False
+                )
             accounts.record_history(
                 conn, user_id=int(user["id"]), article_id=payload.article_id
             )
@@ -865,7 +1445,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             conn.close()
         return {
             "data": items,
-            "meta": {"total": total, "returned": len(items), "limit": limit, "offset": offset},
+            "meta": _page_meta(
+                total=total,
+                count=len(items),
+                limit=limit,
+                offset=offset,
+                as_of=analysis_contract.format_utc(),
+                include_legacy_count_key=True,
+            ),
         }
 
     @app.post("/v1/me/search-history")
@@ -899,7 +1486,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         conn = _write_conn(s)
         try:
             if db.get_article(conn, payload.article_id) is None:
-                raise HTTPException(status_code=404, detail="未找到该文章")
+                raise wire.http_error(
+                    404, "未找到该文章", code="article_not_found", retryable=False
+                )
             updated = accounts.mark_search_click(
                 conn,
                 user_id=int(user["id"]),
@@ -909,7 +1498,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             conn.close()
         if not updated:
-            raise HTTPException(status_code=404, detail="未找到该搜索记录")
+            raise wire.http_error(404, "未找到该搜索记录", code="not_found", retryable=False)
         return {"data": {"id": history_id, "article_id": payload.article_id, "clicked": True}}
 
     @app.delete("/v1/me/search-history/{history_id}")
@@ -952,7 +1541,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         s: Settings = app.state.settings
         user = _current_user(request)
         if not (0 <= int(payload.digest_time[:2]) <= 23 and 0 <= int(payload.digest_time[3:]) <= 59):
-            raise HTTPException(status_code=400, detail="推送时间格式不正确")
+            raise wire.http_error(400, "推送时间格式不正确", code="bad_request", retryable=False)
         conn = _write_conn(s)
         try:
             prefs = accounts.save_preferences(
@@ -989,43 +1578,83 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             conn.close()
         return {
             "data": items,
-            "meta": {"total": total, "returned": len(items), "limit": limit, "offset": offset},
+            "meta": _page_meta(
+                total=total,
+                count=len(items),
+                limit=limit,
+                offset=offset,
+                as_of=analysis_contract.format_utc(),
+                include_legacy_count_key=True,
+            ),
         }
 
     @app.post("/v1/admin/users")
-    def admin_create_user(payload: AdminUserCreate, request: Request) -> dict:
+    def admin_create_user(payload: AdminUserCreate, request: Request):
         _require_admin(request)
         s: Settings = app.state.settings
         username = payload.username.strip()
-        temporary_password = None
-        password = payload.password
-        if not password:
-            temporary_password = auth.generate_temp_password()
-            password = temporary_password
-        else:
-            policy_error = auth.password_policy_error(password)
-            if policy_error:
-                raise HTTPException(status_code=400, detail=policy_error)
+        ctx = idempotency.build_context(
+            request,
+            s,
+            route="/v1/admin/users",
+            payload=payload.model_dump(mode="json"),
+        )
+        temporary_password: str | None = None
         conn = _write_conn(s)
         try:
-            user = auth.create_user(
-                conn,
-                username=username,
-                password=password,
-                display_name=payload.display_name,
-                department=payload.department,
-                role=payload.role,
-                must_change_password=payload.must_change_password if not temporary_password else True,
-            )
+            conn.execute("BEGIN IMMEDIATE")
+            if ctx is not None:
+                hit = idempotency.lookup(conn, ctx)
+                if hit is not None:
+                    conn.rollback()
+                    return idempotency.replay_response(hit)
+            password = payload.password
+            if not password:
+                temporary_password = auth.generate_temp_password()
+                password = temporary_password
+            else:
+                policy_error = auth.password_policy_error(password)
+                if policy_error:
+                    raise wire.http_error(400, policy_error, code="bad_request", retryable=False)
+            try:
+                user = auth.create_user(
+                    conn,
+                    username=username,
+                    password=password,
+                    display_name=payload.display_name,
+                    department=payload.department,
+                    role=payload.role,
+                    must_change_password=(
+                        payload.must_change_password if not temporary_password else True
+                    ),
+                    commit=False,
+                )
+            except sqlite3.IntegrityError:
+                raise wire.http_error(
+                    409, "用户名已存在", code="conflict", retryable=False
+                ) from None
             _audit(request, conn, "admin.user_create", target=username, detail=f"role={payload.role}")
+            data = dict(user)
+            if temporary_password:
+                data["temporary_password"] = temporary_password
+            if ctx is not None:
+                stored = dict(user)
+                if temporary_password:
+                    stored["temporary_password"] = None
+                    stored["temporary_password_redacted"] = True
+                    stored["temporary_password_only_once"] = True
+                stored["replayed"] = True
+                body = wire.success_body({"data": stored})
+                idempotency.store(conn, ctx, status_code=200, body=body)
             conn.commit()
-        except sqlite3.IntegrityError:
-            raise HTTPException(status_code=409, detail="用户名已存在") from None
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
         finally:
             conn.close()
-        data = dict(user)
-        if temporary_password:
-            data["temporary_password"] = temporary_password
+        if ctx is not None:
+            return JSONResponse(status_code=200, content=wire.success_body({"data": data}))
         return {"data": data}
 
     @app.patch("/v1/admin/users/{user_id}")
@@ -1034,7 +1663,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         s: Settings = app.state.settings
         if admin is not None and int(admin["id"]) == user_id:
             if payload.status == "disabled" or payload.role == "user":
-                raise HTTPException(status_code=400, detail="不能禁用或降级当前登录的管理员")
+                raise wire.http_error(
+                    400,
+                    "不能禁用或降级当前登录的管理员",
+                    code="bad_request",
+                    retryable=False,
+                )
         conn = _write_conn(s)
         try:
             updated = accounts.update_user(
@@ -1047,7 +1681,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 commit=False,
             )
             if updated is None:
-                raise HTTPException(status_code=404, detail="用户不存在")
+                raise wire.http_error(404, "用户不存在", code="not_found", retryable=False)
             if payload.status == "disabled":
                 accounts.revoke_user_sessions(conn, user_id, commit=False)
             _audit(request, conn, "admin.user_update", target=str(user_id))
@@ -1057,14 +1691,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"data": updated}
 
     @app.post("/v1/admin/users/{user_id}/reset-password")
-    def admin_reset_password(user_id: int, request: Request) -> dict:
+    def admin_reset_password(user_id: int, request: Request):
         _require_admin(request)
         s: Settings = app.state.settings
+        ctx = idempotency.build_context(
+            request,
+            s,
+            route="/v1/admin/users/{user_id}/reset-password",
+            payload={"user_id": user_id},
+        )
         conn = _write_conn(s)
+        temp: str | None = None
         try:
+            conn.execute("BEGIN IMMEDIATE")
+            if ctx is not None:
+                hit = idempotency.lookup(conn, ctx)
+                if hit is not None:
+                    conn.rollback()
+                    return idempotency.replay_response(hit)
             user = accounts.get_user(conn, user_id)
             if user is None:
-                raise HTTPException(status_code=404, detail="用户不存在")
+                raise wire.http_error(404, "用户不存在", code="not_found", retryable=False)
             temp = auth.generate_temp_password()
             digest, salt, iterations = auth.hash_password(temp)
             accounts.update_user_password(
@@ -1078,9 +1725,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
             accounts.revoke_user_sessions(conn, user_id, commit=False)
             _audit(request, conn, "admin.user_reset_password", target=str(user_id))
+            if ctx is not None:
+                stored = {
+                    "user_id": user_id,
+                    "reset": True,
+                    "temporary_password": None,
+                    "temporary_password_redacted": True,
+                    "replayed": True,
+                }
+                body = wire.success_body({"data": stored})
+                idempotency.store(conn, ctx, status_code=200, body=body)
             conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
         finally:
             conn.close()
+        if ctx is not None:
+            return JSONResponse(
+                status_code=200,
+                content=wire.success_body(
+                    {"data": {"user_id": user_id, "temporary_password": temp}}
+                ),
+            )
         return {"data": {"user_id": user_id, "temporary_password": temp}}
 
     # 站点配置的唯一真相是 crawler 的 sources.local.json。管理台不再维护一份
@@ -1094,9 +1762,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             items = client.list_sites()
         except UpstreamError as exc:
-            raise HTTPException(
-                status_code=_upstream_status(exc), detail=f"读取爬虫站点配置失败: {exc}"
-            ) from exc
+            raise _upstream_http_error(exc, "读取爬虫站点配置失败") from exc
         finally:
             client.close()
         return {"data": items, "meta": {"total": len(items), "source": "crawler"}}
@@ -1110,7 +1776,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             site = client.create_site(values)
         except UpstreamError as exc:
-            raise HTTPException(status_code=_upstream_status(exc), detail=str(exc)) from exc
+            raise _upstream_http_error(exc, "创建站点配置失败") from exc
         finally:
             client.close()
         conn = _write_conn(s)
@@ -1130,7 +1796,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             site = client.update_site(name, values)
         except UpstreamError as exc:
-            raise HTTPException(status_code=_upstream_status(exc), detail=str(exc)) from exc
+            raise _upstream_http_error(exc, "更新站点配置失败") from exc
         finally:
             client.close()
         conn = _write_conn(s)
@@ -1149,7 +1815,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             client.delete_site(name)
         except UpstreamError as exc:
-            raise HTTPException(status_code=_upstream_status(exc), detail=str(exc)) from exc
+            raise _upstream_http_error(exc, "删除站点配置失败") from exc
         finally:
             client.close()
         conn = _write_conn(s)
@@ -1200,7 +1866,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             conn.close()
         return {
             "data": items,
-            "meta": {"total": total, "returned": len(items), "limit": limit, "offset": offset},
+            "meta": _page_meta(
+                total=total,
+                count=len(items),
+                limit=limit,
+                offset=offset,
+                as_of=analysis_contract.format_utc(),
+                include_legacy_count_key=True,
+            ),
         }
 
     @app.get("/v1/categories")
@@ -1314,24 +1987,43 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         s: Settings = app.state.settings
         lock = app.state.analyze_lock
         if not lock.acquire(blocking=False):
-            raise HTTPException(status_code=409, detail="已有分析或清单生成任务在运行，请稍后再试")
+            raise wire.http_error(
+                409,
+                "已有分析或清单生成任务在运行，请稍后再试",
+                code="conflict",
+                retryable=False,
+            )
         try:
             result = analyze_batch(s, limit=limit, force=force)
+        except LLMPauseError as exc:
+            LOG.warning("分析被 LLM 预算/熔断保护阻止: %s", getattr(exc, "reason", ""))
+            raise _llm_pause_http(exc) from exc
         except sqlite3.OperationalError as exc:
             # 只读/繁忙是部署与并发语义，不是「分析失败」：502 会让客户端以为上游
             # 挂了并重试整批。放在通用分支之前，才能被映射成 503 + Retry-After。
             mapped = _write_failure(exc)
             if mapped is None:
-                LOG.exception("分析失败")
-                raise HTTPException(
-                    status_code=502, detail=f"分析失败，内部错误: {type(exc).__name__}"
+                LOG.error("分析失败: %s", type(exc).__name__)
+                raise wire.http_error(
+                    502,
+                    "分析失败，请稍后再试",
+                    code="upstream_error",
+                    retryable=True,
                 ) from exc
-            LOG.warning("分析因数据库状态失败：%s", exc)
+            LOG.warning(
+                "分析因数据库状态失败：%s",
+                telemetry.redact_text(f"{type(exc).__name__}: {exc}", s),
+            )
             raise mapped from exc
         except Exception as exc:
             # 不要把上游/LLM 响应体回传给调用方（可能含内部地址与提示词）
-            LOG.exception("分析失败")
-            raise HTTPException(status_code=502, detail=f"分析失败，内部错误: {type(exc).__name__}") from exc
+            LOG.error("分析失败: %s", type(exc).__name__)
+            raise wire.http_error(
+                502,
+                "分析失败，请稍后再试",
+                code="upstream_error",
+                retryable=True,
+            ) from exc
         finally:
             lock.release()
         # 清理是维护动作：失败只记日志，不能把已成功的分析结果改写成 502。
@@ -1340,6 +2032,93 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except Exception:
             LOG.exception("清理过期数据失败（不影响本次分析结果）")
         return {"data": result}
+
+    @app.post("/v1/ingest/articles")
+    async def ingest_articles(request: Request):
+        """WP3: 服务级幂等事件入站；只入队、不调用 LLM。"""
+        _require_service(request)
+        s: Settings = app.state.settings
+        # WP3: worker 模式下 worker 未健康（未启动/心跳过期/reaper 过期）时
+        # 拒绝入站，避免 drain 把未被消费的事件当成成功。读接口可继续降级服务。
+        if s.stage_queue_mode == "worker":
+            runtime = readiness_mod.operational_summary(s)
+            if not runtime.get("healthy"):
+                raise wire.http_error(
+                    503,
+                    "阶段 worker 未就绪，事件未接收",
+                    code="service_unavailable",
+                    retryable=True,
+                    retry_after_seconds=2,
+                )
+        body_limit = ingest_mod.effective_max_body_bytes(s)
+        raw_length = request.headers.get("content-length")
+        if raw_length:
+            try:
+                if int(raw_length) > body_limit:
+                    raise wire.http_error(
+                        413, "请求体过大", code="payload_too_large", retryable=False
+                    )
+            except ValueError:
+                pass
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > body_limit:
+                raise wire.http_error(
+                    413, "请求体过大", code="payload_too_large", retryable=False
+                )
+        try:
+            payload = json.loads(bytes(body).decode("utf-8")) if body else None
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise wire.http_error(
+                422, "请求体不是合法 JSON", code="validation_error", retryable=False
+            ) from exc
+
+        def _run_ingest():
+            conn = db.connect(s.db_path, busy_timeout_ms=3000)
+            try:
+                return ingest_mod.ingest_batch(conn, s, payload)
+            finally:
+                conn.close()
+
+        try:
+            result = await run_in_threadpool(_run_ingest)
+        except ingest_mod.IngestRequestError as exc:
+            raise wire.http_error(
+                exc.status_code, exc.message, code=None, retryable=False
+            ) from exc
+        public = ingest_mod.public_ingest_response(result)
+        status_code = int(result.get("http_status") or 200)
+        if status_code == 200:
+            return public
+        return JSONResponse(
+            status_code=422,
+            content={
+                "code": wire.error_code(422, "unsupported_hash_version"),
+                "msg": "不支持的 hash/payload 版本",
+                "data": public["data"],
+            },
+        )
+
+    @app.get("/v1/ingest/capabilities")
+    def ingest_capabilities(request: Request):
+        """WP2: 版本协商能力声明（与 ingest 相同服务鉴权）。"""
+        _require_service(request)
+        s: Settings = app.state.settings
+        return {"data": readiness_mod.capabilities(s)}
+
+    @app.get("/v1/ingest/readiness")
+    def ingest_readiness(request: Request):
+        """WP2: 只读 readiness 门禁（未就绪返回 503 + 统一信封 data）。"""
+        _require_service(request)
+        s: Settings = app.state.settings
+        status_code, data = readiness_mod.collect_readiness(s)
+        if status_code == 200:
+            return {"data": data}
+        return JSONResponse(
+            status_code=503,
+            content={"code": 50301, "msg": "ingest 未就绪", "data": data},
+        )
 
     @app.get("/v1/articles")
     def articles(
@@ -1354,15 +2133,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         source: Annotated[list[str] | None, Query(description="只在这些站点里筛选")] = None,
         published_from: str | None = Query(default=None, description="发布日期下限 YYYY-MM-DD"),
         published_to: str | None = Query(default=None, description="发布日期上限 YYYY-MM-DD（含当天）"),
-        min_relevance: float | None = Query(default=None, ge=0, le=1, description="最低文章语义相关性 0-1"),
-        sort: str = Query(default="published_desc", description="排序键，支持 relevance_desc/asc（个性化）与 relevance_score_desc/asc（语义）"),
+        min_relevance: float | None = Query(default=None, ge=0, le=1, description="最低文章价值分 0-1（旧参数，v2 激活时按 value_score 过滤）"),
+        value_band: str | None = Query(default=None, description="按服务端价值档位筛选：high / medium / low"),
+        sort: str = Query(default="published_desc", description="排序键：published_desc/asc、value_score_desc/asc（价值）、relevance_desc/asc（旧个性化）"),
         limit: int = Query(default=20, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
         include_highlights: bool = Query(
-            default=False, description="高相关文章附带要素摘要（≥80 分才返回）"
+            default=False, description="高价值文章附带要素摘要（value_band=high 才返回）"
         ),
     ) -> dict:
         s: Settings = app.state.settings
+        band = _validate_value_band(value_band)
+        value_active = s.value_v2_active
         try:
             since = db.normalize_day(published_from)
             until = db.normalize_day_end(published_to)
@@ -1395,6 +2177,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     published_from=since,
                     published_to=until,
                     min_relevance=min_relevance,
+                    value_band=band,
+                    value_active=value_active,
                     sort="published_desc",
                     limit=RELEVANCE_CANDIDATE_LIMIT,
                     offset=0,
@@ -1420,25 +2204,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     published_from=since,
                     published_to=until,
                     min_relevance=min_relevance,
+                    value_band=band,
+                    value_active=value_active,
                     sort=sort,
                     limit=limit,
                     offset=offset,
                 )
                 recommend.annotate_rows(rows, profile)
             if include_highlights:
-                db.attach_highlights(conn, rows)
+                db.attach_highlights(conn, rows, value_active=value_active)
+            db.shape_value_rows(rows, value_active=value_active)
+            latest_analyzed_row = conn.execute(
+                "SELECT MAX(analyzed_at) FROM analyzed_articles"
+            ).fetchone()
+            latest_analyzed_at = str(latest_analyzed_row[0]) if latest_analyzed_row and latest_analyzed_row[0] else None
         finally:
             conn.close()
         return {
             "data": rows,
             "meta": {
                 "total": total,
+                "count": len(rows),
                 "limit": limit,
                 "offset": offset,
+                "has_more": offset + len(rows) < total,
+                "total_scope": "exact",
                 "sort": sort,
                 # 两个时间列都为空的行无法判断是否落在区间内，会被排除；条数单独
                 # 报出来，前端才能解释「为什么 total 比预期少」而不是当成丢数据。
                 "undated_excluded": undated,
+                "as_of": analysis_contract.format_utc(),
+                "latest_analyzed_at": latest_analyzed_at,
             },
         }
 
@@ -1457,6 +2253,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         finally:
             conn.close()
+        db.shape_value_rows(items, value_active=s.value_v2_active)
         return {
             "data": items,
             "meta": {
@@ -1496,8 +2293,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         source: Annotated[list[str] | None, Query(description="只在这些站点里检索")] = None,
         published_from: str | None = Query(default=None, description="发布日期下限 YYYY-MM-DD"),
         published_to: str | None = Query(default=None, description="发布日期上限 YYYY-MM-DD（含当天）"),
-        min_relevance: float | None = Query(default=None, ge=0, le=1, description="最低文章语义相关性 0-1"),
-        sort: str = Query(default="relevance", description="类内排序：relevance/published_desc/published_asc"),
+        min_relevance: float | None = Query(default=None, ge=0, le=1, description="最低文章价值分 0-1（旧参数，v2 激活时按 value_score 过滤）"),
+        value_band: str | None = Query(default=None, description="按服务端价值档位筛选：high / medium / low"),
+        sort: str = Query(default="relevance", description="类内排序：relevance（查询相关度）/published_desc/published_asc"),
         per_category: int = Query(default=20, ge=1, le=100, description="每个大类返回多少条"),
         include_body: bool = Query(default=False, description="是否返回正文（默认不返回，节省带宽）"),
         mode: str | None = Query(default=None, description="检索模式：semantic / keyword / hybrid（默认取 SEARCH_MODE；semantic 下文号/数字类自动 hybrid）"),
@@ -1509,6 +2307,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         算出同一个分数，所以 `groups[].items[]` 的顺序就是最终顺序。
         """
         s: Settings = app.state.settings
+        band = _validate_value_band(value_band)
+        value_active = s.value_v2_active
         if sort not in db.SEARCH_SORTS:
             raise HTTPException(status_code=422, detail=f"未知排序: {sort}")
         try:
@@ -1530,11 +2330,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         history_id: int | None = None
         try:
             semantic_result: dict | None = None
-            fallback_reason = ""
+            runtime = getattr(app.state, "model_runtime", None)
+            runtime_available = bool(
+                runtime is not None and getattr(runtime, "available", False)
+            )
+            fallback_code = ""
+            fallback_message = ""
             if requested_mode in ("semantic", "hybrid"):
-                runtime = getattr(app.state, "model_runtime", None)
-                if runtime is None or not getattr(runtime, "available", False):
-                    fallback_reason = "本地模型不可用"
+                if not runtime_available:
+                    if s.embedding_backend == "none":
+                        fallback_code = "embedding_backend_disabled"
+                        fallback_message = "语义检索未启用，已使用关键词检索"
+                    else:
+                        fallback_code = "local_model_unavailable"
+                        fallback_message = "本地语义模型不可用，已使用关键词检索"
                 else:
                     try:
                         semantic_result = search_semantic.search_semantic(
@@ -1551,6 +2360,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             published_from=since,
                             published_to=until,
                             min_relevance=min_relevance,
+                            value_band=band,
+                            value_active=value_active,
                             per_category=per_category,
                             include_body=include_body,
                             sort=sort,
@@ -1561,15 +2372,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             rerank_enabled=s.rerank_enabled,
                             hybrid=use_hybrid,
                             keyword_top=s.hybrid_keyword_top,
+                            query_cache_enabled=s.query_embed_cache_enabled,
+                            query_cache_ttl_seconds=s.query_embed_cache_ttl_seconds,
+                            query_cache_max_entries=s.query_embed_cache_max_entries,
+                            query_preprocess_version=s.query_embed_preprocess_version,
+                            settings=s,
                         )
                     except search_semantic.SemanticSearchUnavailable as exc:
-                        LOG.warning("语义检索不可用，回退关键词路径: %s", exc)
-                        fallback_reason = str(exc)
-                    except Exception as exc:  # runtime 抛错也必须回退，不能把检索打成 500
+                        LOG.warning("语义检索不可用，回退关键词路径（%s）", type(exc).__name__)
+                        detail = str(exc)
+                        if "重排" in detail:
+                            fallback_code = "hybrid_rerank_unavailable"
+                            fallback_message = "重排模型不可用，已使用关键词检索"
+                        elif "嵌入向量" in detail or "还没有" in detail:
+                            fallback_code = "embeddings_missing"
+                            fallback_message = "语义索引尚未建立，已使用关键词检索"
+                        else:
+                            fallback_code = "semantic_unavailable"
+                            fallback_message = "语义检索暂不可用，已使用关键词检索"
+                    except Exception:  # runtime 抛错也必须回退，不能把检索打成 500
                         LOG.exception("语义检索失败，回退关键词路径")
-                        fallback_reason = f"{type(exc).__name__}: {exc}"
+                        fallback_code = "semantic_error"
+                        fallback_message = "语义检索暂时不可用，已使用关键词检索"
             if semantic_result is not None:
                 result = semantic_result
+                result["semantic_status"] = "ok"
+                result["fallback_reason"] = ""
+                result["fallback_message"] = ""
             else:
                 result = db.search_grouped(
                     conn,
@@ -1588,15 +2417,67 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     published_from=since,
                     published_to=until,
                     min_relevance=min_relevance,
+                    value_band=band,
+                    value_active=value_active,
                     per_category=per_category,
                     include_body=include_body,
                     sort=sort,
                 )
                 result["mode"] = "keyword"
                 if requested_mode in ("semantic", "hybrid"):
-                    result["semantic"] = {"fallback_reason": fallback_reason or "semantic unavailable"}
+                    code = fallback_code or "semantic_error"
+                    message = fallback_message or "语义检索暂时不可用，已使用关键词检索"
+                    result["semantic_status"] = "fallback"
+                    result["fallback_reason"] = code
+                    result["fallback_message"] = message
+                    result["semantic"] = {
+                        "fallback_reason": message,
+                        "fallback_code": code,
+                        "fallback_message": message,
+                    }
+                else:
+                    result["semantic_status"] = "not_requested"
+                    result["fallback_reason"] = ""
+                    result["fallback_message"] = ""
+            result["semantic_candidates_truncated"] = bool(
+                result.get("semantic_candidates_truncated", False)
+            )
+            existing_cov = result.get("embedding_coverage")
+            if (
+                isinstance(existing_cov, dict)
+                and existing_cov.get("model") == s.local_embed_model
+            ):
+                coverage = {
+                    **existing_cov,
+                    "runtime_available": runtime_available,
+                }
+            else:
+                coverage = db.embedding_coverage_summary(conn, model=s.local_embed_model)
+                coverage["runtime_available"] = runtime_available
+            result["embedding_coverage"] = coverage
         finally:
             conn.close()
+        groups = result.get("groups") or []
+        rendered_count = sum(
+            len(group.get("items") or [])
+            for group in groups
+            if isinstance(group, dict)
+        )
+        truncated = bool(result.get("truncated"))
+        group_truncated = any(
+            isinstance(group, dict)
+            and len(group.get("items") or []) < int(group.get("count") or 0)
+            for group in groups
+        )
+        result["count"] = rendered_count
+        result["total_scope"] = "lower_bound" if truncated else "exact"
+        result["has_more"] = bool(
+            truncated
+            or group_truncated
+            or rendered_count < int(result.get("total") or 0)
+        )
+        result["offset"] = 0
+        _shape_search_result(result, value_active=value_active)
         # 登录用户的检索自动留痕：前端不用额外发一次请求，点击归因
         # 只需拿返回的 search_history_id 回填 clicked_article_id。
         #
@@ -1613,7 +2494,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"data": result, "meta": {"search_history_id": history_id}}
 
     @app.get("/v1/articles/{article_id}")
-    def article_detail(article_id: str, request: Request):
+    def article_detail(
+        article_id: str,
+        request: Request,
+        record_history: bool = Query(
+            default=True,
+            description="已登录用户打开详情时是否自动记录浏览历史（默认 true；预取/后台请求可传 false）",
+        ),
+    ):
         s: Settings = app.state.settings
         user = getattr(request.state, "user", None)
         conn = connect(s)
@@ -1625,6 +2513,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     if user is not None
                     else False
                 )
+                # WP9 契约 v2 article-detail additive 对齐：旧客户端/客户端 fixture
+                # 读取 content/raw_content/images；保留后端既有 body/body_html。
+                if "content" not in row:
+                    row["content"] = row.get("body")
+                if "raw_content" not in row:
+                    row["raw_content"] = row.get("body")
+                if "images" not in row:
+                    row["images"] = []
+                db.shape_value_row(row, value_active=s.value_v2_active)
+                if s.value_v2_active:
+                    vs = db.get_value_score(conn, article_id)
+                    row["value_dimensions"] = vs["dimensions"] if vs else None
+                    row["value_evidence"] = vs["evidence"] if vs else None
+                else:
+                    row["value_dimensions"] = None
+                    row["value_evidence"] = None
         finally:
             conn.close()
         if row is None:
@@ -1637,7 +2541,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     }
                 },
             )
-        if user is not None:
+        if user is not None and record_history:
             _record_history_quietly(s, user_id=int(user["id"]), article_id=article_id)
         return {"data": row}
 
@@ -1692,10 +2596,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """
         s: Settings = app.state.settings
         force = bool(payload and payload.force)
+        ctx = (
+            idempotency.build_context(
+                request,
+                s,
+                route="/v1/articles/{article_id}/checklist",
+                payload={"article_id": article_id, "force": force},
+            )
+            if force
+            else None
+        )
         conn = _write_conn(s)
         try:
+            if ctx is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                hit = idempotency.lookup(conn, ctx)
+                if hit is not None:
+                    conn.rollback()
+                    return idempotency.replay_response(hit)
+                conn.rollback()
             row = db.get_article(conn, article_id)
             existing = None if force else db.get_checklist(conn, article_id)
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
         finally:
             conn.close()
         if row is None:
@@ -1728,8 +2653,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # 也避免多个并发 force 请求把上游打满。拿不到锁时明确返回 409。
         lock = app.state.analyze_lock
         if not lock.acquire(blocking=False):
-            raise HTTPException(status_code=409, detail="已有分析或清单生成任务在运行，请稍后再试")
+            raise wire.http_error(
+                409,
+                "已有分析或清单生成任务在运行，请稍后再试",
+                code="checklist_locked",
+                retryable=False,
+            )
         try:
+            # 拿到全局锁后、调用 LLM/生成器前必须再次检查幂等键：并发同 key
+            # 请求可能在初始（锁外）lookup 时尚未看到对方提交的记录；旧实现
+            # 只在生成完成后才复查，会重复生成/重复计费。force=true 同样必须复查。
+            if ctx is not None:
+                conn = _write_conn(s)
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    hit = idempotency.lookup(conn, ctx)
+                    if hit is not None:
+                        conn.rollback()
+                        return idempotency.replay_response(hit)
+                    conn.rollback()
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
+                finally:
+                    conn.close()
             # 等锁期间可能已有别的请求生成完成，或批处理完成重分类并删除了旧清单：
             # 非 force 必须在持锁后复查，并且按最新的文章行重新判断资格，
             # 避免按锁前的旧类别/旧正文重新写入已失效的清单。
@@ -1766,19 +2714,50 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     )
                 if existing is not None:
                     return _checklist_data(row, existing)
-            result = checklist_service.build_for_input(s, source)
+            try:
+                result = checklist_service.build_for_input(s, source)
+            except LLMPauseError as exc:
+                raise _llm_pause_http(exc) from exc
             items = checklist_service.items_payload(result)
             conn = _write_conn(s)
             try:
-                db.save_checklist(conn, article_id=article_id, engine=result.engine, items=items)
+                conn.execute("BEGIN IMMEDIATE")
+                if ctx is not None:
+                    hit = idempotency.lookup(conn, ctx)
+                    if hit is not None:
+                        conn.rollback()
+                        return idempotency.replay_response(hit)
+                db.save_checklist(
+                    conn,
+                    article_id=article_id,
+                    engine=result.engine,
+                    items=items,
+                    commit=False,
+                )
                 checklist = db.get_checklist(conn, article_id)
+                if checklist is None:  # pragma: no cover - save_checklist 成功时不会发生
+                    raise wire.http_error(
+                        500,
+                        "清单已生成但读取失败",
+                        code="internal_error",
+                        retryable=True,
+                    )
+                payload_dict = _checklist_data(row, checklist)
+                body = wire.success_body(payload_dict)
+                if ctx is not None:
+                    idempotency.store(conn, ctx, status_code=200, body=body)
+                conn.commit()
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
             finally:
                 conn.close()
         finally:
             lock.release()
-        if checklist is None:  # pragma: no cover - save_checklist 成功时不会发生
-            raise HTTPException(status_code=500, detail="清单已生成但读取失败")
-        return _checklist_data(row, checklist)
+        if ctx is not None:
+            return JSONResponse(status_code=200, content=body)
+        return payload_dict
 
     @app.get("/v1/notifications")
     def notifications(
@@ -1806,7 +2785,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             conn.close()
         return {
             "data": items,
-            "meta": {"total": total, "unread": unread, "returned": len(items), "limit": limit},
+            "meta": _page_meta(
+                total=total,
+                count=len(items),
+                limit=limit,
+                offset=0,
+                as_of=analysis_contract.format_utc(),
+                extra={"unread": unread},
+                include_legacy_count_key=True,
+            ),
         }
 
     @app.post("/v1/notifications/read-all")
@@ -1836,7 +2823,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             conn.close()
         if item is None:
-            raise HTTPException(status_code=404, detail=f"未找到通知: {notification_id}")
+            raise wire.http_error(
+                404, f"未找到通知: {notification_id}", code="not_found", retryable=False
+            )
         return {"data": item}
 
     @app.get("/v1/schemas")
@@ -1876,57 +2865,263 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         s: Settings = app.state.settings
         conn = connect(s)
         try:
-            return {"data": db.list_runs(conn, limit)}
+            rows = db.list_runs(conn, limit)
         finally:
             conn.close()
+        for row in rows:
+            if isinstance(row, dict) and row.get("detail"):
+                row["detail"] = telemetry.sanitize_stored_detail(row["detail"], s)
+        return {"data": rows}
+
+    @app.get("/v1/stats/llm")
+    def llm_stats(hours: int = Query(default=24, ge=1, le=720)) -> dict:
+        """阶段耗时/attempt/token/fallback/队列/缓存/provider 聚合（无高基数 article_id）。"""
+        s: Settings = app.state.settings
+        conn = connect(s)
+        try:
+            data = telemetry.collect_llm_stats(conn, s, hours=hours)
+        finally:
+            conn.close()
+        return {"data": data}
+
+    @app.get("/v1/stats/embeddings")
+    def embedding_stats() -> dict:
+        """只读 embedding backlog/coverage health（无 article_id/正文）。"""
+        s: Settings = app.state.settings
+        conn = connect(s)
+        try:
+            data = backfill_embeddings.embedding_health(
+                s, conn=conn, runtime=getattr(app.state, "model_runtime", None)
+            )
+        finally:
+            conn.close()
+        return {"data": data}
 
     @app.post("/v1/jobs")
     def create_job(body: AnalyzeJobRequest, request: Request):
         """Submit an async analysis batch. Same payload while queued/running reuses the job."""
         _require_operator(request)
+        s: Settings = app.state.settings
         jobs: JobManager = app.state.jobs
+        ctx = idempotency.build_context(
+            request,
+            s,
+            route="/v1/jobs",
+            payload=body.model_dump(mode="json"),
+        )
+
+        def _build_response(job: dict[str, Any]) -> dict[str, Any]:
+            safe = _safe_job(job, s) or {}
+            return wire.success_body({"data": {**safe, "idempotent_replay": False}})
+
         try:
-            job = jobs.submit(limit=body.limit, force=body.force, concurrency=body.concurrency)
-        except JobQueueFull as exc:
-            return JSONResponse(
-                status_code=429,
-                content={
-                    "error": {
-                        "code": "too_many_jobs",
-                        "status": 429,
-                        "message": str(exc),
-                    }
-                },
+            if ctx is None:
+                job = jobs.submit(
+                    limit=body.limit, force=body.force, concurrency=body.concurrency
+                )
+                return JSONResponse(status_code=202, content=_build_response(job))
+            job, hit = jobs.submit(
+                limit=body.limit,
+                force=body.force,
+                concurrency=body.concurrency,
+                idempotency_ctx=ctx,
+                response_builder=_build_response,
             )
-        return JSONResponse(status_code=202, content={"data": job})
+            if hit is not None:
+                return idempotency.replay_response(hit, mark_replay_in_data=True)
+            return JSONResponse(status_code=202, content=_build_response(job))
+        except JobQueueFull as exc:
+            raise wire.http_error(
+                429,
+                "待处理作业过多，请稍后再试",
+                code="too_many_jobs",
+                retryable=True,
+                retry_after_seconds=2,
+            ) from exc
 
     @app.get("/v1/jobs")
-    def list_jobs(limit: int = Query(default=20, ge=1, le=100)) -> dict:
+    def list_jobs(
+        request: Request,
+        limit: int = Query(default=20, ge=1, le=100),
+        offset: int = Query(default=0, ge=0),
+        status: str | None = Query(default=None),
+    ) -> dict:
+        _require_operator(request)
         s: Settings = app.state.settings
+        status_value = (status or "").strip().lower() or None
+        if status_value is not None and status_value not in db.JOB_STATUSES:
+            raise wire.http_error(
+                422,
+                f"未知作业状态: {status}",
+                code="validation_error",
+                details=[
+                    {
+                        "loc": ["query", "status"],
+                        "msg": f"可选值: {', '.join(db.JOB_STATUSES)}",
+                        "type": "value_error",
+                    }
+                ],
+                retryable=False,
+            )
         conn = connect(s)
         try:
-            return {"data": db.list_analysis_jobs(conn, limit)}
+            rows, total = db.list_analysis_jobs_page(
+                conn,
+                limit,
+                offset=offset,
+                status=status_value,
+                max_attempts=s.stage_max_attempts,
+            )
         finally:
             conn.close()
+        return {
+            "data": [_safe_job(row, s) for row in rows],
+            "meta": _page_meta(
+                total=total,
+                count=len(rows),
+                limit=limit,
+                offset=offset,
+                as_of=analysis_contract.format_utc(),
+            ),
+        }
 
     @app.get("/v1/jobs/{job_id}")
-    def get_job(job_id: str) -> dict:
+    def get_job(job_id: str, request: Request) -> dict:
+        _require_operator(request)
         s: Settings = app.state.settings
         conn = connect(s)
         try:
-            job = db.get_analysis_job(conn, job_id)
+            job = db.get_analysis_job(conn, job_id, max_attempts=s.stage_max_attempts)
         finally:
             conn.close()
         if job is None:
-            raise HTTPException(status_code=404, detail=f"未找到分析任务: {job_id}")
-        return {"data": job}
+            raise wire.http_error(
+                404, "未找到分析任务", code="job_not_found", retryable=False
+            )
+        return {"data": _safe_job(job, s)}
+
+    @app.get("/v1/jobs/{job_id}/stages")
+    def get_job_stages(
+        job_id: str,
+        request: Request,
+        status: str | None = Query(default=None),
+        stage: str | None = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict:
+        """WP3: queryable durable stage state model for a job's analysis run."""
+        _require_operator(request)
+        s: Settings = app.state.settings
+        conn = connect(s)
+        try:
+            row = conn.execute(
+                "SELECT id, analysis_run_id FROM analysis_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            if row is None:
+                raise wire.http_error(
+                    404, "未找到分析任务", code="job_not_found", retryable=False
+                )
+            from app import stage_queue
+
+            if status is not None and str(status).strip().lower() not in stage_queue.STAGE_STATES:
+                raise wire.http_error(
+                    422,
+                    f"unknown stage status: {status}",
+                    code="validation_error",
+                    retryable=False,
+                )
+            run_id = row["analysis_run_id"]
+            if run_id is None:
+                return {
+                    "data": [],
+                    "meta": {
+                        "job_id": job_id,
+                        "analysis_run_id": None,
+                        "count": 0,
+                        "limit": limit,
+                        "offset": offset,
+                        "status": status,
+                        "stage": stage,
+                    },
+                }
+            try:
+                rows = stage_queue.load_stage_state(
+                    conn,
+                    run_id=int(run_id),
+                    status=str(status).strip().lower() if status is not None else None,
+                    stage=stage,
+                    limit=limit,
+                    offset=offset,
+                )
+            except ValueError as exc:
+                raise wire.http_error(
+                    422, str(exc), code="validation_error", retryable=False
+                ) from exc
+        finally:
+            conn.close()
+        sanitized: list[dict] = []
+        for item in rows:
+            out = dict(item)
+            out["article_id"] = telemetry.pseudonym(out.pop("article_id", ""))
+            out["article_ref"] = out["article_id"]
+            out.pop("article_id", None)
+            if out.get("error_summary"):
+                out["error_summary"] = telemetry.sanitize_stored_error(
+                    out["error_summary"], s
+                )
+            sanitized.append(out)
+        return {
+            "data": sanitized,
+            "meta": {
+                "job_id": job_id,
+                "analysis_run_id": int(run_id),
+                "count": len(sanitized),
+                "limit": limit,
+                "offset": offset,
+                "status": status,
+                "stage": stage,
+            },
+        }
+
+    @app.post("/v1/jobs/{job_id}/resume")
+    def resume_job(job_id: str, request: Request):
+        _require_operator(request)
+        jobs: JobManager = app.state.jobs
+        try:
+            job = jobs.resume(job_id)
+        except LookupError as exc:
+            raise wire.http_error(
+                404, "未找到分析任务", code="job_not_found", retryable=False
+            ) from exc
+        except ValueError as exc:
+            raise wire.http_error(
+                409, str(exc), code="job_not_resumable", retryable=False
+            ) from exc
+        except (JobQueueFull, RuntimeError) as exc:
+            raise wire.http_error(
+                409,
+                "当前无法恢复作业，请稍后再试",
+                code="job_not_resumable",
+                retryable=False,
+            ) from exc
+        return JSONResponse(
+            status_code=202,
+            content={"data": _safe_job(job, app.state.settings)},
+        )
 
     @app.exception_handler(RequestValidationError)
     async def validation_handler(request: Request, exc: RequestValidationError):
+        details = _sanitize_validation_details(exc.errors())
         return JSONResponse(
             status_code=422,
             content={
-                "error": {"code": 422, "status": 422, "message": "参数校验失败", "details": exc.errors()},
+                "error": {
+                    "code": "validation_error",
+                    "status": 422,
+                    "message": "请求参数校验失败",
+                    "details": details,
+                    "retryable": False,
+                },
             },
         )
 
@@ -1943,11 +3138,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             LOG.error("数据库操作失败：%s", exc, exc_info=True)
             return JSONResponse(
                 status_code=500,
-                content={"error": {"code": 500, "message": "数据库操作失败"}},
+                content={
+                    "error": {
+                        "code": "internal_error",
+                        "status": 500,
+                        "message": "数据库操作失败",
+                        "retryable": True,
+                    }
+                },
             )
+        error: dict[str, Any] = {
+            "status": mapped.status_code,
+            "message": str(mapped.detail),
+        }
+        code = getattr(mapped, "error_code", None)
+        if code:
+            error["code"] = code
+        retryable = getattr(mapped, "error_retryable", None)
+        if retryable is not None:
+            error["retryable"] = retryable
+        retry_after = getattr(mapped, "error_retry_after_seconds", None)
+        if retry_after is not None:
+            error["retry_after_seconds"] = retry_after
         return JSONResponse(
             status_code=mapped.status_code,
-            content={"error": {"code": mapped.status_code, "message": mapped.detail}},
+            content={"error": error},
             headers=getattr(mapped, "headers", None),
         )
 
@@ -1955,9 +3170,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def http_exc_handler(request, exc: HTTPException):
         # headers 必须透传：503 + Retry-After 里，Retry-After 只存在于 exc.headers，
         # 不带给客户端的话「稍后重试」这个语义就丢了，客户端只能硬撞。
+        error: dict[str, Any] = {
+            "status": exc.status_code,
+            "message": str(exc.detail),
+        }
+        code = getattr(exc, "error_code", None)
+        if code:
+            error["code"] = code
+        details = getattr(exc, "error_details", None)
+        if details is not None:
+            error["details"] = details
+        retryable = getattr(exc, "error_retryable", None)
+        if retryable is not None:
+            error["retryable"] = retryable
+        retry_after = getattr(exc, "error_retry_after_seconds", None)
+        if retry_after is not None:
+            error["retry_after_seconds"] = retry_after
         return JSONResponse(
             status_code=exc.status_code,
-            content={"error": {"code": exc.status_code, "message": exc.detail}},
+            content={"error": error},
             headers=getattr(exc, "headers", None),
         )
 

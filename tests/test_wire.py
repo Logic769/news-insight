@@ -51,7 +51,19 @@ def test_auth_failure_uses_business_code(client):
     resp = client.get("/v1/schemas")
     assert resp.status_code == 401
     body = resp.json()
-    assert body == {"code": 40101, "msg": "未登录或登录已过期", "data": None}
+    assert body == {
+        "code": 40101,
+        "msg": "未登录或登录已过期",
+        "data": None,
+        "details": None,
+        "error": {
+            "code": "unauthorized",
+            "status": 401,
+            "message": "未登录或登录已过期",
+            "details": None,
+            "retryable": False,
+        },
+    }
 
 
 def test_validation_error_keeps_details(client):
@@ -65,6 +77,11 @@ def test_validation_error_keeps_details(client):
 
 def test_not_found_codes_distinguish_article_and_checklist(client):
     assert client.post("/v1/analyze", params={"limit": 4}, headers=HEADERS).status_code == 200
+
+    # 申报文章在按需 POST 前同样没有清单，返回 40402
+    project_without = client.get("/v1/articles/a1f0c3e2b7d94a51/checklist", headers=HEADERS)
+    assert project_without.status_code == 404
+    assert project_without.json()["code"] == 40402
 
     no_checklist = client.get("/v1/articles/c3a2e5f4d9b06c73/checklist", headers=HEADERS)
     assert no_checklist.status_code == 404
@@ -86,6 +103,14 @@ def test_unmatched_route_and_method_are_error_envelopes(client):
         "code": 40400,
         "msg": "Not Found",
         "data": None,
+        "details": None,
+        "error": {
+            "code": "not_found",
+            "status": 404,
+            "message": "Not Found",
+            "details": None,
+            "retryable": False,
+        },
     }
 
     method = client.post("/v1/schemas", headers=HEADERS)
@@ -113,6 +138,14 @@ def test_unhandled_exception_is_a_json_error_envelope(tmp_path, monkeypatch):
         "code": 50001,
         "msg": "服务器内部错误",
         "data": None,
+        "details": None,
+        "error": {
+            "code": "internal_error",
+            "status": 500,
+            "message": "服务器内部错误",
+            "details": None,
+            "retryable": True,
+        },
     }
 
 
@@ -135,7 +168,19 @@ def test_pre_wrapped_error_envelope_is_not_overwritten(tmp_path, monkeypatch):
     with TestClient(app) as c:
         resp = c.get("/v1/_wrapped_404", headers=HEADERS)
     assert resp.status_code == 404
-    assert resp.json() == {"code": 40402, "msg": "清单不存在", "data": None}
+    assert resp.json() == {
+        "code": 40402,
+        "msg": "清单不存在",
+        "data": None,
+        "details": None,
+        "error": {
+            "code": "checklist_not_found",
+            "status": 404,
+            "message": "清单不存在",
+            "details": None,
+            "retryable": False,
+        },
+    }
 
 
 def test_lock_error_has_its_own_business_code():

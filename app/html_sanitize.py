@@ -10,6 +10,7 @@ together with their content.  Pure stdlib so no new runtime dependency.
 from __future__ import annotations
 
 import html
+import re
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
@@ -29,9 +30,15 @@ _ALLOWED_ATTRS = {
 }
 _VOID_TAGS = {"br", "hr", "img"}
 _SAFE_SCHEMES = {"http", "https", "mailto", "tel"}
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def _safe_url(value: str) -> bool:
+    # 控制字符（NUL、换行、DEL 等）既不是合法 URL 内容，也会让 urlsplit 与
+    # 浏览器对 scheme 的判断不一致；必须在任何短路判断（含 # 片段）之前拒绝，
+    # 否则 "#\x00x" 这类值会绕过检查并原样输出控制字符。
+    if _CONTROL_CHARS_RE.search(value):
+        return False
     raw = value.strip()
     if not raw or raw.startswith("#"):
         return True

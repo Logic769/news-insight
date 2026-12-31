@@ -71,6 +71,7 @@ def create_user(
     password_salt: str,
     password_iterations: int,
     must_change_password: bool = False,
+    commit: bool = True,
 ) -> dict[str, Any]:
     now = _now_iso()
     cur = conn.execute(
@@ -91,7 +92,8 @@ def create_user(
             now,
         ),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     user_id = int(cur.lastrowid or 0)
     row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
     assert row is not None
@@ -330,7 +332,12 @@ def list_favorites(
     conn: sqlite3.Connection, *, user_id: int, limit: int = 50, offset: int = 0
 ) -> tuple[list[dict[str, Any]], int]:
     total = int(
-        conn.execute("SELECT COUNT(*) FROM favorites WHERE user_id = ?", (user_id,)).fetchone()[0]
+        conn.execute(
+            "SELECT COUNT(*) FROM favorites f"
+            " JOIN analyzed_articles a ON a.article_id = f.article_id"
+            " WHERE f.user_id = ?",
+            (user_id,),
+        ).fetchone()[0]
     )
     rows = conn.execute(
         """SELECT f.article_id, f.created_at AS favorited_at,
@@ -364,7 +371,12 @@ def list_history(
     conn: sqlite3.Connection, *, user_id: int, limit: int = 50, offset: int = 0
 ) -> tuple[list[dict[str, Any]], int]:
     total = int(
-        conn.execute("SELECT COUNT(*) FROM browse_history WHERE user_id = ?", (user_id,)).fetchone()[0]
+        conn.execute(
+            "SELECT COUNT(*) FROM browse_history h"
+            " JOIN analyzed_articles a ON a.article_id = h.article_id"
+            " WHERE h.user_id = ?",
+            (user_id,),
+        ).fetchone()[0]
     )
     rows = conn.execute(
         """SELECT h.article_id, h.viewed_at,
@@ -381,6 +393,46 @@ def list_history(
 def clear_history(conn: sqlite3.Connection, *, user_id: int) -> int:
     cur = conn.execute("DELETE FROM browse_history WHERE user_id = ?", (user_id,))
     conn.commit()
+    return int(cur.rowcount)
+
+
+def count_favorites(conn: sqlite3.Connection, *, user_id: int) -> int:
+    """可浏览收藏总数（与 list_favorites 相同的 JOIN 口径）。"""
+    return int(
+        conn.execute(
+            "SELECT COUNT(*) FROM favorites f"
+            " JOIN analyzed_articles a ON a.article_id = f.article_id"
+            " WHERE f.user_id = ?",
+            (user_id,),
+        ).fetchone()[0]
+    )
+
+
+def existing_favorites(
+    conn: sqlite3.Connection, *, user_id: int, article_ids: list[str]
+) -> set[str]:
+    """当前用户实际拥有的收藏 ID 集合（无写、无 commit；调用方持有事务）。"""
+    if not article_ids:
+        return set()
+    placeholders = ",".join("?" for _ in article_ids)
+    rows = conn.execute(
+        f"SELECT article_id FROM favorites WHERE user_id = ? AND article_id IN ({placeholders})",
+        (user_id, *article_ids),
+    ).fetchall()
+    return {str(row[0]) for row in rows}
+
+
+def delete_favorites(
+    conn: sqlite3.Connection, *, user_id: int, article_ids: list[str]
+) -> int:
+    """批量删除当前用户的收藏；不 commit，返回真实删除行数。"""
+    if not article_ids:
+        return 0
+    placeholders = ",".join("?" for _ in article_ids)
+    cur = conn.execute(
+        f"DELETE FROM favorites WHERE user_id = ? AND article_id IN ({placeholders})",
+        (user_id, *article_ids),
+    )
     return int(cur.rowcount)
 
 

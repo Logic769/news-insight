@@ -19,19 +19,169 @@
 
 from __future__ import annotations
 
+import heapq
 import logging
+import math
 import re
 import sqlite3
-from collections.abc import Sequence
+import sys
+from array import array
+from collections.abc import Iterator, Sequence
 from typing import Any
 
-import numpy as np
+try:  # numpy 是必需依赖；保留无 NumPy 的安全回退（纯 Python 余弦）。
+    import numpy as np
+except ImportError:  # pragma: no cover - exercised via monkeypatch in tests
+    np = None  # type: ignore[assignment]
 
-from app import db
+from app import analysis_contract, db, query_cache
 from app import search as search_mod
 from app.tagging import TagDef
 
 LOG = logging.getLogger("news_insight.search_semantic")
+
+# 语义候选向量分块扫描大小：限制单次矩阵乘法的峰值内存，同时避免逐行 Python 循环。
+_SEMANTIC_SCAN_CHUNK = 1024
+
+_SEMANTIC_ITEM_SQL = (
+    "SELECT a.article_id, a.source, a.url, a.title, a.published_at, a.published_at_utc,"
+    " a.content_length, a.category, a.category_confidence, a.category_engine,"
+    " a.industry, a.industry_confidence, a.industry_engine,"
+    " a.relevance_score, a.relevance_engine, a.relevance_reason,"
+    " a.value_score, a.value_band, a.category_fit, a.value_engine, a.value_reason, a.value_score_version,"
+    " a.tag_engine, a.analyzed_at"
+)
+
+
+def _normalize_query_vector(query_vector: Any) -> tuple[int, Any]:
+    """Normalize the query vector; NumPy path keeps float32 like the legacy code."""
+    if np is not None:
+        qvec = np.asarray(query_vector, dtype="float32")
+        qdim = int(qvec.shape[-1])
+        qnorm = float(np.linalg.norm(qvec))
+        if qnorm <= 0:
+            raise SemanticSearchUnavailable("查询向量是零向量")
+        return qdim, qvec / qnorm
+    values = [float(v) for v in query_vector]
+    qdim = len(values)
+    qnorm = math.sqrt(math.fsum(v * v for v in values))
+    if qnorm <= 0:
+        raise SemanticSearchUnavailable("查询向量是零向量")
+    return qdim, [v / qnorm for v in values]
+
+
+def _batch_cosines(blobs: list[bytes], *, qdim: int, qvec: Any) -> list[float]:
+    """Cosine = dot product (stored vectors are L2-normalized) for one chunk."""
+    if not blobs:
+        return []
+    if np is not None:
+        matrix = np.frombuffer(b"".join(blobs), dtype="<f4").reshape(len(blobs), qdim)
+        return [float(x) for x in (matrix @ qvec)]
+    out: list[float] = []
+    for blob in blobs:
+        arr = array("f")
+        arr.frombytes(blob)
+        if sys.byteorder != "little":
+            arr.byteswap()
+        out.append(math.fsum(float(a) * float(b) for a, b in zip(arr, qvec, strict=False)))
+    return out
+
+
+def _load_item_metadata(
+    conn: sqlite3.Connection, article_ids: Sequence[str]
+) -> dict[str, dict[str, Any]]:
+    """Load full list metadata only for the selected top-K candidates."""
+    out: dict[str, dict[str, Any]] = {}
+    unique_ids = list(dict.fromkeys(str(aid) for aid in article_ids if aid))
+    for chunk_start in range(0, len(unique_ids), 500):
+        chunk = unique_ids[chunk_start : chunk_start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        for row in conn.execute(
+            _SEMANTIC_ITEM_SQL + " FROM analyzed_articles a WHERE a.article_id IN (" + placeholders + ")",
+            chunk,
+        ):
+            out[str(row["article_id"])] = dict(row)
+    return out
+
+
+def _iter_semantic_rank_chunks(
+    conn: sqlite3.Connection,
+    *,
+    embedding_model: str,
+    qdim: int,
+    clauses: list[str],
+    args: list[Any],
+) -> Iterator[list[tuple[Any, str, bytes]]]:
+    """Yield chunked (article_id, category, vector_blob) candidates for ranking.
+
+    Unfiltered searches split the scan into two covering reads: the category map
+    comes from an index-only scan of analyzed_articles (category, time, article_id
+    is already indexed) and the vectors come from article_embeddings only. This
+    avoids the per-row random table lookup (which reads the large body page) that
+    dominated the 50k-row benchmark (~2.1s -> ~0.7s). Filtered searches use a
+    CROSS JOIN so every filter clause is evaluated by SQLite with identical
+    semantics while the filter indexes drive the join order.
+    """
+    if not clauses:
+        # Explicit read transaction so the category map and vector scan see the
+        # same snapshot when concurrent writers commit between statements.
+        started_tx = False
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
+            started_tx = True
+        try:
+            category_map: dict[str, str] = {}
+            for row in conn.execute("SELECT article_id, category FROM analyzed_articles"):
+                category_map[str(row[0])] = str(row[1] or "")
+            cursor = conn.execute(
+                "SELECT article_id, vector FROM article_embeddings"
+                " WHERE model = ? AND dim = ? AND vector IS NOT NULL AND length(vector) = ?",
+                [embedding_model, qdim, qdim * 4],
+            )
+            while True:
+                rows = cursor.fetchmany(_SEMANTIC_SCAN_CHUNK)
+                if not rows:
+                    break
+                valid: list[tuple[Any, str, bytes]] = []
+                for row in rows:
+                    key = str(row[0])
+                    if key not in category_map:
+                        continue
+                    blob = row[1]
+                    if blob is None or len(blob) != qdim * 4:
+                        continue
+                    valid.append((row[0], category_map[key], blob))
+                if valid:
+                    yield valid
+        finally:
+            if started_tx:
+                conn.execute("ROLLBACK")
+        return
+
+    rank_sql = (
+        "SELECT a.article_id, a.category, e.vector"
+        # CROSS JOIN fixes the join order: filtered searches first narrow a via the
+        # filter indexes (source/category/day/value_band/...), then look up only
+        # those article_ids in the embeddings (model, article_id) covering index.
+        # Plain JOIN made SQLite scan all embeddings and re-check every article
+        # (50k category+source+date: ~864ms -> ~9ms; 100k: >4s -> <0.1s).
+        " FROM analyzed_articles a CROSS JOIN article_embeddings e ON e.article_id = a.article_id"
+        " WHERE e.model = ? AND e.dim = ? AND e.vector IS NOT NULL AND length(e.vector) = ?"
+        + (" AND " + " AND ".join(clauses) if clauses else "")
+    )
+    cursor = conn.execute(rank_sql, [embedding_model, qdim, qdim * 4, *args])
+    while True:
+        rows = cursor.fetchmany(_SEMANTIC_SCAN_CHUNK)
+        if not rows:
+            break
+        valid = []
+        for row in rows:
+            blob = row[2]
+            if blob is None or len(blob) != qdim * 4:
+                continue
+            valid.append((row[0], str(row[1] or ""), blob))
+        if valid:
+            yield valid
 
 # 与 db.search_candidates 输出字段对齐（不含内部列 title_norm/body_norm）。
 _ITEM_FIELDS = (
@@ -51,6 +201,12 @@ _ITEM_FIELDS = (
     "relevance_score",
     "relevance_engine",
     "relevance_reason",
+    "value_score",
+    "value_band",
+    "category_fit",
+    "value_engine",
+    "value_reason",
+    "value_score_version",
     "tag_engine",
     "analyzed_at",
 )
@@ -124,6 +280,8 @@ def _common_filter_clauses(
     industries: Sequence[str] | None,
     sources: Sequence[str] | None,
     min_relevance: float | None,
+    value_band: str | None = None,
+    value_active: bool = False,
 ) -> tuple[list[str], list[Any]] | None:
     """与 search_candidates 同口径的过滤子句；None = 该筛选组合必为空集。"""
     clauses: list[str] = []
@@ -144,8 +302,13 @@ def _common_filter_clauses(
     clauses.extend(src_clauses)
     args.extend(src_args)
     if min_relevance is not None:
-        clauses.append("a.relevance_score IS NOT NULL AND a.relevance_score >= ?")
+        score_col = "a.value_score" if value_active else "a.relevance_score"
+        clauses.append(f"{score_col} IS NOT NULL AND {score_col} >= ?")
         args.append(float(min_relevance))
+    if value_band:
+        clause, band_args = db._band_filter_clause(value_band, value_active)
+        clauses.append(clause)
+        args.extend(band_args)
     return clauses, args
 
 
@@ -159,12 +322,19 @@ def _semantic_undated_excluded(
     published_from: str | None,
     published_to: str | None,
     min_relevance: float | None,
+    value_band: str | None = None,
+    value_active: bool = False,
 ) -> int:
     """带日期过滤时被排除的「无日期」向量命中数；口径同 db._undated_excluded。"""
     if not (published_from or published_to):
         return 0
     common = _common_filter_clauses(
-        categories=categories, industries=industries, sources=sources, min_relevance=min_relevance
+        categories=categories,
+        industries=industries,
+        sources=sources,
+        min_relevance=min_relevance,
+        value_band=value_band,
+        value_active=value_active,
     )
     if common is None:
         return 0
@@ -172,7 +342,9 @@ def _semantic_undated_excluded(
     where = " AND ".join(["e.model = ?", *clauses, db._DAY_MISSING_SQL])
     row = conn.execute(
         "SELECT COUNT(*) FROM analyzed_articles a"
-        " JOIN article_embeddings e ON e.article_id = a.article_id"
+        # 与候选扫描同口径：先按筛选条件缩小 analyzed_articles，再经
+        # (model, article_id) 覆盖索引计数；避免 e 外层扫描全部向量行。
+        " CROSS JOIN article_embeddings e ON e.article_id = a.article_id"
         " WHERE " + where,
         [embedding_model, *args],
     ).fetchone()
@@ -195,6 +367,34 @@ def _load_tag_confidences(
     return out
 
 
+def _load_selected_bodies(
+    conn: sqlite3.Connection, article_ids: Sequence[str]
+) -> dict[str, dict[str, Any]]:
+    """按入选 ID 批量取 rerank/打分所需正文与归一列。
+
+    首轮候选查询只带元数据和向量；cosine top-k 定出 selected 后才取正文，
+    避免把全量候选的 body/body_norm 读进内存。SQL 显式限定 article_id IN
+    并分批，和原查询取到的 title_norm/body_norm/body 列值一致，保证打分与
+    include_body 响应等价。
+    """
+    unique_ids = list(dict.fromkeys(str(aid) for aid in article_ids if aid))
+    out: dict[str, dict[str, Any]] = {}
+    for chunk_start in range(0, len(unique_ids), 500):
+        chunk = unique_ids[chunk_start : chunk_start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        for row in conn.execute(
+            "SELECT article_id, body, title_norm, body_norm FROM analyzed_articles"
+            " WHERE article_id IN (" + placeholders + ")",
+            chunk,
+        ):
+            out[str(row["article_id"])] = {
+                "body": row["body"],
+                "title_norm": row["title_norm"],
+                "body_norm": row["body_norm"],
+            }
+    return out
+
+
 def search_semantic(
     conn: sqlite3.Connection,
     *,
@@ -210,6 +410,8 @@ def search_semantic(
     published_from: str | None = None,
     published_to: str | None = None,
     min_relevance: float | None = None,
+    value_band: str | None = None,
+    value_active: bool = False,
     per_category: int = 20,
     include_body: bool = False,
     sort: str = "relevance",
@@ -220,6 +422,11 @@ def search_semantic(
     rerank_enabled: bool = True,
     hybrid: bool = False,
     keyword_top: int = 10,
+    query_cache_enabled: bool = True,
+    query_cache_ttl_seconds: float = query_cache.DEFAULT_QUERY_CACHE_TTL_SECONDS,
+    query_cache_max_entries: int = query_cache.DEFAULT_QUERY_CACHE_MAX_ENTRIES,
+    query_preprocess_version: str = query_cache.QUERY_EMBED_PREPROCESS_VERSION,
+    settings: Any = None,
 ) -> dict[str, Any]:
     """Run semantic search and return the same grouped shape as db.search_grouped.
 
@@ -231,16 +438,35 @@ def search_semantic(
     query = search_mod.resolve_query(raw_query, tags)
 
     mode_name = "hybrid" if hybrid else "semantic"
+    coverage = db.embedding_coverage_summary(conn, model=embedding_model)
+    coverage_block = {
+        **coverage,
+        "runtime_available": bool(getattr(runtime, "available", False)),
+    }
 
-    def _sem_block(reranked: bool, candidates: int, keyword_candidates: int = 0) -> dict[str, Any]:
+    def _sem_block(
+        reranked: bool,
+        candidates: int,
+        keyword_candidates: int = 0,
+        *,
+        candidates_truncated: bool = False,
+        keyword_truncated: bool = False,
+        keyword_complement: int = 0,
+        keyword_complement_truncated: bool = False,
+    ) -> dict[str, Any]:
         block: dict[str, Any] = {
             "embedding_model": embedding_model,
             "reranked": reranked,
             "rerank_model": rerank_model or None,
             "candidates": candidates,
+            "candidates_truncated": candidates_truncated,
+            "keyword_truncated": keyword_truncated,
         }
         if hybrid:
             block["keyword_candidates"] = keyword_candidates
+        else:
+            block["keyword_complement_candidates"] = keyword_complement
+            block["keyword_complement_truncated"] = keyword_complement_truncated
         return block
 
     if query.is_empty:
@@ -255,17 +481,30 @@ def search_semantic(
             "count": 0,
             "truncated": False,
             "undated_excluded": 0,
+            "embedding_coverage": coverage_block,
+            "semantic_candidates_truncated": False,
+            "semantic_status": "ok",
+            "fallback_reason": "",
+            "fallback_message": "",
             "semantic": _sem_block(False, 0),
         }
 
-    coverage = conn.execute(
-        "SELECT COUNT(*) FROM article_embeddings WHERE model = ?", (embedding_model,)
-    ).fetchone()
-    if not coverage or int(coverage[0]) == 0:
-        raise SemanticSearchUnavailable(f"还没有 {embedding_model} 的嵌入向量（先跑 backfill-embeddings）")
+    # 正常路径直接复用上面的 coverage 统计；只有「有向量行但没有对应 analyzed 行」
+    # 的孤儿场景才需要再查一次，保持与原错误判定完全一致。
+    if int(coverage_block.get("covered") or 0) <= 0:
+        coverage = conn.execute(
+            "SELECT COUNT(*) FROM article_embeddings WHERE model = ?", (embedding_model,)
+        ).fetchone()
+        if not coverage or int(coverage[0]) == 0:
+            raise SemanticSearchUnavailable(f"还没有 {embedding_model} 的嵌入向量（先跑 backfill-embeddings）")
 
     common = _common_filter_clauses(
-        categories=categories, industries=industries, sources=sources, min_relevance=min_relevance
+        categories=categories,
+        industries=industries,
+        sources=sources,
+        min_relevance=min_relevance,
+        value_band=value_band,
+        value_active=value_active,
     )
     if common is None:
         clauses: list[str] = ["0"]
@@ -276,49 +515,77 @@ def search_semantic(
         clauses = list(clauses) + list(time_clauses)
         args = list(args) + list(time_args)
 
-    sql = (
-        "SELECT a.article_id, a.source, a.url, a.title, a.published_at, a.published_at_utc,"
-        " a.content_length, a.category, a.category_confidence, a.category_engine,"
-        " a.industry, a.industry_confidence, a.industry_engine,"
-        " a.relevance_score, a.relevance_engine, a.relevance_reason,"
-        " a.tag_engine, a.analyzed_at, a.title_norm, a.body_norm, a.body,"
-        " e.vector, e.dim"
-        " FROM analyzed_articles a JOIN article_embeddings e ON e.article_id = a.article_id"
-        " WHERE e.model = ?" + (" AND " + " AND ".join(clauses) if clauses else "")
+    query_vector = query_cache.embed_query_vector(
+        runtime,
+        embedding_model=embedding_model,
+        raw_query=raw_query,
+        cache_enabled=query_cache_enabled,
+        ttl_seconds=query_cache_ttl_seconds,
+        max_entries=query_cache_max_entries,
+        preprocess_version=query_preprocess_version,
+        settings=settings,
+        shared_conn=conn,
+        namespace=analysis_contract.configured_namespace(),
     )
-    rows = conn.execute(sql, [embedding_model, *args]).fetchall()
-
-    qvec = np.asarray(runtime.embed_texts([raw_query])[0], dtype="float32")
-    qdim = int(qvec.shape[-1])
-    qnorm = float(np.linalg.norm(qvec))
-    if qnorm <= 0:
-        raise SemanticSearchUnavailable("查询向量是零向量")
-    qvec = qvec / qnorm
-
-    by_category: dict[str, list[dict[str, Any]]] = {}
-    for row in rows:
-        item = dict(row)
-        dim = int(item.get("dim") or 0)
-        blob = item.get("vector")
-        if dim != qdim or blob is None:
-            continue
-        vector = np.frombuffer(blob, dtype="<f4")
-        if int(vector.shape[0]) != qdim:
-            continue
-        item["_cosine"] = float(vector @ qvec)
-        item.pop("vector", None)
-        item.pop("dim", None)
-        by_category.setdefault(str(item.get("category") or ""), []).append(item)
-
+    qdim, qvec = _normalize_query_vector(query_vector)
     k = max(0, min(int(per_category), int(rerank_max_per_category)))
-    selected: list[dict[str, Any]] = []
+
+    # 只扫描排序必需的数据（article_id/category/vector），按固定大小分块做矩阵乘；
+    # 每类只保留 top-K 堆，避免把全量候选元数据与向量同时读进 Python 内存。
+    # 排序键与旧实现一致：(_cosine, article_id) 降序；category 首次出现顺序也保留。
+    heaps: dict[str, list[tuple[float, Any]]] = {}
+    counts: dict[str, int] = {}
+    category_seq: list[str] = []
+    for rank_chunk in _iter_semantic_rank_chunks(
+        conn,
+        embedding_model=embedding_model,
+        qdim=qdim,
+        clauses=clauses,
+        args=args,
+    ):
+        valid_blobs = [blob for _, _, blob in rank_chunk]
+        cosines = _batch_cosines(valid_blobs, qdim=qdim, qvec=qvec)
+        for (aid, cat, _), cosine in zip(rank_chunk, cosines, strict=True):
+            if cat not in counts:
+                category_seq.append(cat)
+                counts[cat] = 0
+                heaps[cat] = []
+            counts[cat] += 1
+            if k > 0:
+                key = (float(cosine), aid)
+                heap = heaps[cat]
+                if len(heap) < k:
+                    heapq.heappush(heap, key)
+                elif key > heap[0]:
+                    heapq.heapreplace(heap, key)
+
     truncated = False
-    for items in by_category.values():
-        items.sort(key=lambda x: (x["_cosine"], x["article_id"]), reverse=True)
-        if len(items) > k:
+    semantic_truncated = False
+    chosen_pairs: list[tuple[Any, float]] = []
+    for cat in category_seq:
+        heap = heaps[cat]
+        if len(heap) < counts[cat]:
             truncated = True
-        selected.extend(items[:k])
+            semantic_truncated = True
+        chosen = sorted(heap, key=lambda pair: (pair[0], pair[1]), reverse=True)
+        for cosine_value, aid in chosen:
+            chosen_pairs.append((aid, float(cosine_value)))
+    meta_by_id = _load_item_metadata(conn, [str(aid) for aid, _ in chosen_pairs]) if chosen_pairs else {}
+    selected: list[dict[str, Any]] = []
+    for aid, cosine in chosen_pairs:
+        item = meta_by_id.get(str(aid))
+        if item is None:
+            continue
+        item["_cosine"] = cosine
+        item["_retrieval"] = "semantic"
+        selected.append(item)
+    # 此时 selected 只含语义候选（元数据 + cosine）；先记下它们，等 hybrid 并集
+    # 完成后只对入选文章批量补正文/归一列。关键词侧候选自带 body，不需要补。
+    semantic_selected = list(selected)
     keyword_added = 0
+    keyword_truncated = False
+    keyword_complement = 0
+    keyword_complement_truncated = False
     if hybrid:
         # 关键词侧的候选：db.search_grouped 的结果里按分数取前 keyword_top 个（全局）,
         # 与语义每类 top-K 并集去重；重排统一决定最终排序。
@@ -333,6 +600,8 @@ def search_semantic(
             published_from=published_from,
             published_to=published_to,
             min_relevance=min_relevance,
+            value_band=value_band,
+            value_active=value_active,
             per_category=max(int(per_category), int(keyword_top)),
             include_body=True,
             sort="relevance",
@@ -358,11 +627,98 @@ def search_semantic(
             x["title_norm"] = None
             x["body_norm"] = None
             x["_cosine"] = None
+            x["_retrieval"] = "keyword"
             selected.append(x)
             seen_ids.add(aid)
             keyword_added += 1
         if keyword_cut:
             truncated = True
+            keyword_truncated = True
+        keyword_groups_truncated = any(
+            len(group.get("items") or []) < int(group.get("count") or 0)
+            for group in (keyword_result.get("groups") or [])
+        )
+        if keyword_result.get("truncated") or keyword_groups_truncated:
+            # 关键词候选集打满 _CANDIDATE_LIMIT 时，hybrid 的 total 同样是下界；
+            # search_grouped 按类 per_category 切片也可能截掉候选（count 保留全量、
+            # items 被切），两种截断都必须报 truncated，不能漏报下界。
+            truncated = True
+            keyword_truncated = True
+    elif coverage_block["missing"] > 0 and int(keyword_top) > 0:
+        # WP1: 对无 embedding 但 keyword 命中的文章提供有界关键词补集，避免语义索引
+        # 更新期间这些文章从搜索结果中完全消失；绝不在请求内同步回填向量。
+        keyword_result = db.search_grouped(
+            conn,
+            raw_query=raw_query,
+            tags=tags,
+            category_order=category_order,
+            categories=categories,
+            sources=sources,
+            industries=industries,
+            published_from=published_from,
+            published_to=published_to,
+            min_relevance=min_relevance,
+            value_band=value_band,
+            value_active=value_active,
+            per_category=max(int(per_category), int(keyword_top)),
+            include_body=True,
+            sort="relevance",
+        )
+        kw_items = [it for g in keyword_result["groups"] for it in g["items"]]
+        kw_items.sort(
+            key=lambda it: (
+                -float((it.get("relevance") or {}).get("score", 0.0)),
+                it["article_id"],
+            )
+        )
+        seen_ids = {x["article_id"] for x in selected}
+        kw_candidates = [it for it in kw_items if it["article_id"] not in seen_ids]
+        embedded_ids: set[str] = set()
+        candidate_ids = [str(it["article_id"]) for it in kw_candidates]
+        for start in range(0, len(candidate_ids), 500):
+            chunk = candidate_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            for row in conn.execute(
+                "SELECT article_id FROM article_embeddings"
+                f" WHERE model = ? AND article_id IN ({placeholders})",
+                [embedding_model, *chunk],
+            ):
+                embedded_ids.add(str(row["article_id"]))
+        for it in kw_candidates:
+            aid = str(it["article_id"])
+            if aid in embedded_ids:
+                continue
+            if keyword_complement >= int(keyword_top):
+                keyword_complement_truncated = True
+                truncated = True
+                break
+            x = {name: it.get(name) for name in _ITEM_FIELDS}
+            x["body"] = it.get("body")
+            x["title_norm"] = None
+            x["body_norm"] = None
+            x["_cosine"] = None
+            x["_retrieval"] = "keyword_complement"
+            x["_keyword_score"] = float((it.get("relevance") or {}).get("score", 0.0))
+            selected.append(x)
+            seen_ids.add(aid)
+            keyword_complement += 1
+        keyword_groups_truncated = any(
+            len(group.get("items") or []) < int(group.get("count") or 0)
+            for group in (keyword_result.get("groups") or [])
+        )
+        if keyword_result.get("truncated") or keyword_groups_truncated:
+            # 关键词候选集或按类切片被截断时无法确认是否还有缺向量的命中未补入。
+            keyword_complement_truncated = True
+            truncated = True
+    if semantic_selected:
+        body_by_id = _load_selected_bodies(
+            conn, [x["article_id"] for x in semantic_selected]
+        )
+        for x in semantic_selected:
+            payload = body_by_id.get(str(x["article_id"])) or {}
+            x["body"] = payload.get("body")
+            x["title_norm"] = payload.get("title_norm")
+            x["body_norm"] = payload.get("body_norm")
 
     reranked = False
     if (
@@ -394,15 +750,25 @@ def search_semantic(
 
     passed: list[dict[str, Any]] = []
     for x in selected:
-        cosine = x.get("_cosine")
-        semantic_score = _clip01(cosine) if cosine is not None else None
+        cosine_score = x.get("_cosine")
+        semantic_score = _clip01(cosine_score) if cosine_score is not None else None
+        retrieval = str(x.get("_retrieval") or "semantic")
         if reranked:
             rerank_score = _clip01(x["_rerank_score"])
             final_score = rerank_score
         else:
             rerank_score = None
-            final_score = semantic_score if semantic_score is not None else 0.0
-        if final_score < rerank_min_score:
+            if semantic_score is not None:
+                final_score = semantic_score
+            elif retrieval == "keyword_complement":
+                final_score = _clip01(float(x.get("_keyword_score") or 0.0))
+            else:
+                final_score = 0.0
+        if retrieval == "keyword_complement" and not reranked:
+            # 无向量但关键词命中的补集不因向量阈值被过滤掉；>0 已由关键词路径命中。
+            if final_score <= 0:
+                continue
+        elif final_score < rerank_min_score:
             continue
         x["_final_score"] = final_score
         x["_semantic_score"] = semantic_score
@@ -432,6 +798,7 @@ def search_semantic(
         if include_body:
             item["body"] = x.get("body")
         item["relevance"] = rel_dict
+        item["retrieval"] = str(x.get("_retrieval") or "semantic")
         item["_final_score"] = x["_final_score"]
         public.append(item)
 
@@ -484,6 +851,11 @@ def search_semantic(
         "total": len(public),
         "count": sum(len(g["items"]) for g in groups),
         "truncated": truncated,
+        "semantic_candidates_truncated": semantic_truncated,
+        "semantic_status": "ok",
+        "fallback_reason": "",
+        "fallback_message": "",
+        "embedding_coverage": coverage_block,
         "undated_excluded": _semantic_undated_excluded(
             conn,
             embedding_model=embedding_model,
@@ -493,6 +865,16 @@ def search_semantic(
             published_from=published_from,
             published_to=published_to,
             min_relevance=min_relevance,
+            value_band=value_band,
+            value_active=value_active,
         ),
-        "semantic": _sem_block(reranked, len(selected), keyword_added),
+        "semantic": _sem_block(
+            reranked,
+            len(selected),
+            keyword_added,
+            candidates_truncated=semantic_truncated,
+            keyword_truncated=keyword_truncated,
+            keyword_complement=keyword_complement,
+            keyword_complement_truncated=keyword_complement_truncated,
+        ),
     }

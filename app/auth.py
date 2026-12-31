@@ -65,6 +65,7 @@ def create_user(
     department: str = "",
     role: str = "user",
     must_change_password: bool = False,
+    commit: bool = True,
 ) -> dict[str, Any]:
     policy_error = password_policy_error(password)
     if policy_error:
@@ -80,6 +81,7 @@ def create_user(
         password_salt=salt,
         password_iterations=iterations,
         must_change_password=must_change_password,
+        commit=commit,
     )
 
 

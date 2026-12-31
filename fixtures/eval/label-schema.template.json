@@ -1,0 +1,1190 @@
+{
+  "schema_version": "gold-1",
+  "guide_version": "wp1-annotation-guide-1",
+  "notes": [
+    "在 packet.jsonl 每行的 annotation.annotated_at（ISO-8601）与 annotation.labels 中填写标签；不要改动 input。",
+    "extractions 只填写与所选 category 对应的 schema_id 字段；category=other 时 extractions 留空对象 {}。",
+    "value_band 可为 high/medium/low/null；其余字段必须给出合法闭集值。",
+    "所有抽取字段都必须出现标准值结构：value/raw_text/spans/null_reason；value=null 时 null_reason 属于 absent|parse_failed|not_applicable，value 非空时 null_reason=null。",
+    "禁止参考模型输出、另一标注者标签或来源元数据；盲标完成前不要查看另一包。"
+  ],
+  "labels": {
+    "clean_body": "string，清洗后的正文纯文本（保留中文标点，去除 HTML 标签/脚本/导航/广告等噪声，折叠多余空白）",
+    "category": [
+      "project_application",
+      "industry_policy",
+      "talent_application",
+      "enterprise_certification",
+      "funding_subsidy",
+      "other"
+    ],
+    "industry": [
+      "next_gen_it",
+      "high_end_equipment",
+      "new_materials",
+      "biomedicine",
+      "new_energy",
+      "energy_saving",
+      "digital_creative",
+      "modern_agriculture",
+      "modern_services",
+      "other"
+    ],
+    "tags": "从 tags 闭集里选，数组且不重复；一级类相关标签见 categories[].tags",
+    "relevance": "0-100 整数，口径见 app/relevance.py 提示词",
+    "value_band": [
+      "high",
+      "medium",
+      "low",
+      null
+    ],
+    "extractions": "object；键为 <schema_id>.<field>，仅 category 对应的 schema_id"
+  },
+  "field_label": {
+    "value": "标准化值（string/number/boolean/array/null）",
+    "raw_text": "原文证据片段或 null",
+    "spans": [
+      {
+        "start": "int >= 0（相对 input 中用于抽取的文本，默认 body 或 clean_body）",
+        "end": "int >= start"
+      }
+    ],
+    "null_reason": [
+      "absent",
+      "parse_failed",
+      "not_applicable",
+      null
+    ]
+  },
+  "null_reason_definitions": {
+    "absent": "原文没有该信息",
+    "parse_failed": "原文有相关信息但无法解析/归一",
+    "not_applicable": "字段不适用于该文章/该 schema"
+  },
+  "categories": [
+    {
+      "id": "project_application",
+      "name": "项目申报",
+      "description": "政府部门发布的项目/课题/计划申报通知、征集公告、立项与验收安排。",
+      "keywords": [
+        "申报",
+        "征集",
+        "立项",
+        "申报指南",
+        "推荐申报",
+        "项目库",
+        "课题",
+        "验收",
+        "中期检查",
+        "申报通知",
+        "申报条件",
+        "申报材料",
+        "申报截止"
+      ],
+      "tags": [
+        "project_application",
+        "planning",
+        "policy_release"
+      ]
+    },
+    {
+      "id": "industry_policy",
+      "name": "行业政策",
+      "description": "产业规划、实施意见、管理办法、标准规范等政策文件与政策解读。",
+      "keywords": [
+        "实施意见",
+        "若干措施",
+        "管理办法",
+        "指导意见",
+        "行动计划",
+        "规划",
+        "实施细则",
+        "试点",
+        "标准规范",
+        "政策解读",
+        "暂行办法",
+        "工作方案"
+      ],
+      "tags": [
+        "policy_release",
+        "planning",
+        "standard",
+        "public_service"
+      ]
+    },
+    {
+      "id": "talent_application",
+      "name": "人才申报",
+      "description": "人才计划、人才项目、职称与团队评选等面向个人的申报与认定。",
+      "keywords": [
+        "人才计划",
+        "人才项目",
+        "高层次人才",
+        "领军人才",
+        "创新团队",
+        "人才引进",
+        "引才",
+        "职称评审",
+        "博士后",
+        "人才认定",
+        "人才补贴",
+        "人才公寓"
+      ],
+      "tags": [
+        "talent_application",
+        "hr_talent",
+        "project_application",
+        "subsidy"
+      ]
+    },
+    {
+      "id": "enterprise_certification",
+      "name": "企业资质申报",
+      "description": "高新技术企业、专精特新、科技型中小企业等企业资质认定与入库培育。",
+      "keywords": [
+        "高新技术企业",
+        "专精特新",
+        "创新型中小企业",
+        "科技型中小企业",
+        "资质认定",
+        "认定名单",
+        "入库培育",
+        "备案",
+        "复审",
+        "企业技术中心",
+        "认定管理",
+        "评价认定"
+      ],
+      "tags": [
+        "certification",
+        "project_application",
+        "policy_release"
+      ]
+    },
+    {
+      "id": "funding_subsidy",
+      "name": "资金补贴",
+      "description": "财政资金、补贴、奖补、贴息、资助等资金支持政策与兑现通知。",
+      "keywords": [
+        "补贴",
+        "补助",
+        "奖补",
+        "奖励",
+        "专项资金",
+        "扶持资金",
+        "贴息",
+        "资助",
+        "兑现",
+        "拨付",
+        "资金支持",
+        "扶持计划"
+      ],
+      "tags": [
+        "subsidy",
+        "funding",
+        "policy_release"
+      ]
+    },
+    {
+      "id": "other",
+      "name": "其他",
+      "description": "不属于上述 5 类的新闻；只做一级兜底分类，不进入二级关键词打标。",
+      "keywords": [],
+      "tags": []
+    }
+  ],
+  "industries": [
+    {
+      "id": "next_gen_it",
+      "name": "新一代信息技术",
+      "description": "集成电路、人工智能、软件与信息服务、大数据、云计算、通信网络等。",
+      "keywords": [
+        "集成电路",
+        "人工智能",
+        "软件",
+        "大数据",
+        "云计算",
+        "5G",
+        "工业互联网",
+        "信息安全",
+        "芯片",
+        "算法"
+      ]
+    },
+    {
+      "id": "high_end_equipment",
+      "name": "高端装备制造",
+      "description": "智能制造装备、航空航天、轨道交通、机器人、精密仪器等。",
+      "keywords": [
+        "装备制造",
+        "智能制造",
+        "机器人",
+        "航空航天",
+        "轨道交通",
+        "数控机床",
+        "精密仪器",
+        "工程机械"
+      ]
+    },
+    {
+      "id": "new_materials",
+      "name": "新材料",
+      "description": "先进金属、无机非金属、高分子、复合材料、电子材料等。",
+      "keywords": [
+        "新材料",
+        "复合材料",
+        "高分子",
+        "合金",
+        "稀土",
+        "半导体材料",
+        "石墨烯",
+        "碳纤维"
+      ]
+    },
+    {
+      "id": "biomedicine",
+      "name": "生物医药",
+      "description": "生物技术、创新药、医疗器械、医疗服务与健康产业。",
+      "keywords": [
+        "生物医药",
+        "创新药",
+        "医疗器械",
+        "生物技术",
+        "临床试验",
+        "疫苗",
+        "基因",
+        "医药"
+      ]
+    },
+    {
+      "id": "new_energy",
+      "name": "新能源",
+      "description": "光伏、风电、储能、氢能、核能及新能源汽车相关产业。",
+      "keywords": [
+        "新能源",
+        "光伏",
+        "风电",
+        "储能",
+        "氢能",
+        "核电",
+        "锂电池",
+        "新能源汽车"
+      ]
+    },
+    {
+      "id": "energy_saving",
+      "name": "节能环保",
+      "description": "节能降碳、资源循环利用、污染防治与生态环保产业。",
+      "keywords": [
+        "节能",
+        "环保",
+        "降碳",
+        "循环利用",
+        "污染治理",
+        "碳达峰",
+        "碳中和",
+        "绿色低碳"
+      ]
+    },
+    {
+      "id": "digital_creative",
+      "name": "数字创意",
+      "description": "数字内容、文化创意、动漫游戏、影视出版与设计服务。",
+      "keywords": [
+        "数字创意",
+        "文化创意",
+        "动漫",
+        "游戏",
+        "影视",
+        "出版",
+        "设计服务",
+        "数字内容"
+      ]
+    },
+    {
+      "id": "modern_agriculture",
+      "name": "现代农业",
+      "description": "农业种植养殖、种业、农产品加工与农业科技。",
+      "keywords": [
+        "农业",
+        "种业",
+        "种植",
+        "养殖",
+        "农产品",
+        "乡村振兴",
+        "农机",
+        "智慧农业"
+      ]
+    },
+    {
+      "id": "modern_services",
+      "name": "现代服务业",
+      "description": "金融、物流、商务、科技服务、文化旅游等现代服务业。",
+      "keywords": [
+        "现代服务业",
+        "金融服务",
+        "物流",
+        "商务服务",
+        "科技服务",
+        "文化旅游",
+        "电子商务",
+        "会展"
+      ]
+    },
+    {
+      "id": "other",
+      "name": "其他",
+      "description": "无法归入上述行业的新闻。",
+      "keywords": []
+    }
+  ],
+  "tags": [
+    {
+      "id": "politics",
+      "name": "时政",
+      "group": "domain",
+      "keywords": [
+        "会议",
+        "讲话",
+        "调研",
+        "部署",
+        "常委会"
+      ]
+    },
+    {
+      "id": "policy_release",
+      "name": "政策发布",
+      "group": "event",
+      "keywords": [
+        "印发",
+        "出台",
+        "发布",
+        "通知",
+        "实施意见",
+        "若干措施"
+      ]
+    },
+    {
+      "id": "economy",
+      "name": "经济",
+      "group": "domain",
+      "keywords": [
+        "GDP",
+        "经济增长",
+        "消费",
+        "投资",
+        "进出口"
+      ]
+    },
+    {
+      "id": "finance",
+      "name": "金融",
+      "group": "domain",
+      "keywords": [
+        "银行",
+        "保险",
+        "证券",
+        "利率",
+        "信贷"
+      ]
+    },
+    {
+      "id": "tech",
+      "name": "科技",
+      "group": "domain",
+      "keywords": [
+        "技术",
+        "研发",
+        "创新",
+        "专利",
+        "攻关"
+      ]
+    },
+    {
+      "id": "ai",
+      "name": "人工智能",
+      "group": "domain",
+      "keywords": [
+        "人工智能",
+        "大模型",
+        "AI",
+        "算法",
+        "算力"
+      ]
+    },
+    {
+      "id": "semiconductor",
+      "name": "芯片半导体",
+      "group": "domain",
+      "keywords": [
+        "芯片",
+        "半导体",
+        "集成电路",
+        "晶圆"
+      ]
+    },
+    {
+      "id": "biomedicine",
+      "name": "生物医药",
+      "group": "domain",
+      "keywords": [
+        "生物医药",
+        "创新药",
+        "临床试验",
+        "医疗器械"
+      ]
+    },
+    {
+      "id": "new_energy",
+      "name": "新能源",
+      "group": "domain",
+      "keywords": [
+        "光伏",
+        "风电",
+        "储能",
+        "动力电池",
+        "氢能"
+      ]
+    },
+    {
+      "id": "carbon",
+      "name": "双碳",
+      "group": "domain",
+      "keywords": [
+        "碳达峰",
+        "碳中和",
+        "碳排放",
+        "绿色低碳"
+      ]
+    },
+    {
+      "id": "digital",
+      "name": "数字经济",
+      "group": "domain",
+      "keywords": [
+        "数字化",
+        "数字经济",
+        "智能制造",
+        "工业互联网"
+      ]
+    },
+    {
+      "id": "education",
+      "name": "教育",
+      "group": "domain",
+      "keywords": [
+        "教育",
+        "高校",
+        "招生",
+        "学科",
+        "教师"
+      ]
+    },
+    {
+      "id": "health",
+      "name": "医疗健康",
+      "group": "domain",
+      "keywords": [
+        "医院",
+        "医保",
+        "就医",
+        "药品",
+        "公共卫生"
+      ]
+    },
+    {
+      "id": "livelihood",
+      "name": "民生",
+      "group": "domain",
+      "keywords": [
+        "社保",
+        "养老",
+        "住房",
+        "低保",
+        "便民"
+      ]
+    },
+    {
+      "id": "society",
+      "name": "社会",
+      "group": "domain",
+      "keywords": [
+        "社区",
+        "志愿",
+        "文明",
+        "基层治理"
+      ]
+    },
+    {
+      "id": "law",
+      "name": "法治",
+      "group": "domain",
+      "keywords": [
+        "条例",
+        "执法",
+        "司法",
+        "判决",
+        "立法"
+      ]
+    },
+    {
+      "id": "international",
+      "name": "国际",
+      "group": "domain",
+      "keywords": [
+        "外交",
+        "双边",
+        "会谈",
+        "国际组织"
+      ]
+    },
+    {
+      "id": "military",
+      "name": "国防军事",
+      "group": "domain",
+      "keywords": [
+        "国防",
+        "军队",
+        "演习",
+        "征兵"
+      ]
+    },
+    {
+      "id": "sports",
+      "name": "体育",
+      "group": "domain",
+      "keywords": [
+        "赛事",
+        "运动员",
+        "联赛",
+        "比赛"
+      ]
+    },
+    {
+      "id": "culture",
+      "name": "文化",
+      "group": "domain",
+      "keywords": [
+        "文化",
+        "非遗",
+        "文物",
+        "演出",
+        "出版"
+      ]
+    },
+    {
+      "id": "tourism",
+      "name": "文旅",
+      "group": "domain",
+      "keywords": [
+        "旅游",
+        "景区",
+        "文旅",
+        "游客"
+      ]
+    },
+    {
+      "id": "agriculture",
+      "name": "农业农村",
+      "group": "domain",
+      "keywords": [
+        "农业",
+        "乡村",
+        "种植",
+        "粮食",
+        "农户"
+      ]
+    },
+    {
+      "id": "transport",
+      "name": "交通",
+      "group": "domain",
+      "keywords": [
+        "铁路",
+        "高速",
+        "机场",
+        "公交",
+        "航运"
+      ]
+    },
+    {
+      "id": "realestate",
+      "name": "房地产",
+      "group": "domain",
+      "keywords": [
+        "楼市",
+        "房地产",
+        "公积金",
+        "住房贷款"
+      ]
+    },
+    {
+      "id": "auto",
+      "name": "汽车",
+      "group": "domain",
+      "keywords": [
+        "汽车",
+        "新能源车",
+        "整车",
+        "智能网联"
+      ]
+    },
+    {
+      "id": "energy",
+      "name": "能源",
+      "group": "domain",
+      "keywords": [
+        "电力",
+        "煤炭",
+        "油气",
+        "电网"
+      ]
+    },
+    {
+      "id": "environment",
+      "name": "生态环境",
+      "group": "domain",
+      "keywords": [
+        "环保",
+        "污染",
+        "生态",
+        "治理攻坚"
+      ]
+    },
+    {
+      "id": "hr_talent",
+      "name": "人才就业",
+      "group": "domain",
+      "keywords": [
+        "招聘",
+        "人才",
+        "就业",
+        "引才",
+        "技能培训",
+        "高层次人才",
+        "领军人才",
+        "创新团队",
+        "职称",
+        "博士后",
+        "人才计划",
+        "人才项目"
+      ]
+    },
+    {
+      "id": "talent_application",
+      "name": "人才申报",
+      "group": "event",
+      "keywords": [
+        "人才申报",
+        "人才认定",
+        "职称评审",
+        "人才引进",
+        "人才项目",
+        "人才计划",
+        "团队评选",
+        "人才公寓"
+      ]
+    },
+    {
+      "id": "project_application",
+      "name": "项目申报",
+      "group": "event",
+      "keywords": [
+        "申报",
+        "征集",
+        "立项",
+        "评审",
+        "推荐申报",
+        "申报指南",
+        "项目库"
+      ]
+    },
+    {
+      "id": "tender",
+      "name": "招标采购",
+      "group": "event",
+      "keywords": [
+        "招标",
+        "中标",
+        "采购",
+        "询价",
+        "公开招标"
+      ]
+    },
+    {
+      "id": "subsidy",
+      "name": "补贴奖励",
+      "group": "policy",
+      "keywords": [
+        "补贴",
+        "奖励",
+        "补助",
+        "扶持资金",
+        "奖补",
+        "奖补资金",
+        "资助",
+        "兑现",
+        "拨付",
+        "人才补贴",
+        "房租补贴"
+      ]
+    },
+    {
+      "id": "certification",
+      "name": "资质认定",
+      "group": "policy",
+      "keywords": [
+        "认定",
+        "资质",
+        "评审认定",
+        "备案",
+        "高新技术企业",
+        "专精特新",
+        "创新型中小企业",
+        "科技型中小企业",
+        "企业技术中心",
+        "认定名单",
+        "入库培育",
+        "复审"
+      ]
+    },
+    {
+      "id": "standard",
+      "name": "标准规范",
+      "group": "policy",
+      "keywords": [
+        "标准",
+        "规范",
+        "导则",
+        "团体标准"
+      ]
+    },
+    {
+      "id": "funding",
+      "name": "资金支持",
+      "group": "policy",
+      "keywords": [
+        "资金",
+        "专项资金",
+        "基金",
+        "拨款",
+        "贴息",
+        "扶持计划",
+        "资金支持",
+        "经费",
+        "项目资助"
+      ]
+    },
+    {
+      "id": "enterprise_dynamic",
+      "name": "企业动态",
+      "group": "event",
+      "keywords": [
+        "公司",
+        "集团",
+        "签约",
+        "合作",
+        "揭牌"
+      ]
+    },
+    {
+      "id": "product_launch",
+      "name": "产品发布",
+      "group": "event",
+      "keywords": [
+        "发布",
+        "上市",
+        "量产",
+        "新品",
+        "上线"
+      ]
+    },
+    {
+      "id": "investment",
+      "name": "投融资",
+      "group": "event",
+      "keywords": [
+        "融资",
+        "投资",
+        "轮次",
+        "增资",
+        "并购"
+      ]
+    },
+    {
+      "id": "ipo",
+      "name": "上市IPO",
+      "group": "event",
+      "keywords": [
+        "IPO",
+        "上市",
+        "科创板",
+        "创业板",
+        "过会"
+      ]
+    },
+    {
+      "id": "financial_report",
+      "name": "财报业绩",
+      "group": "event",
+      "keywords": [
+        "营收",
+        "净利润",
+        "业绩",
+        "财报",
+        "同比增长"
+      ]
+    },
+    {
+      "id": "safety",
+      "name": "安全生产",
+      "group": "event",
+      "keywords": [
+        "事故",
+        "安全生产",
+        "隐患",
+        "排查",
+        "应急"
+      ]
+    },
+    {
+      "id": "disaster",
+      "name": "气象灾害",
+      "group": "event",
+      "keywords": [
+        "暴雨",
+        "台风",
+        "高温",
+        "预警",
+        "地震"
+      ]
+    },
+    {
+      "id": "anti_corruption",
+      "name": "反腐",
+      "group": "event",
+      "keywords": [
+        "违纪",
+        "违法",
+        "审查",
+        "开除党籍",
+        "双开"
+      ]
+    },
+    {
+      "id": "public_service",
+      "name": "政务服务",
+      "group": "policy",
+      "keywords": [
+        "政务服务",
+        "一网通办",
+        "办理",
+        "窗口",
+        "便民服务"
+      ]
+    },
+    {
+      "id": "planning",
+      "name": "规划计划",
+      "group": "policy",
+      "keywords": [
+        "规划",
+        "行动计划",
+        "实施方案",
+        "三年行动",
+        "十四五",
+        "十五五"
+      ]
+    }
+  ],
+  "extraction_fields": {
+    "enterprise_certification": [
+      {
+        "name": "certification_name",
+        "type": "string",
+        "description": "资质、认定或入库培育项目的正式名称"
+      },
+      {
+        "name": "issuing_authority",
+        "type": "string",
+        "description": "发布或组织认定的单位"
+      },
+      {
+        "name": "certification_level",
+        "type": "string",
+        "description": "资质等级或认定类别，如国家级、省级、专精特新“小巨人”、创新型中小企业"
+      },
+      {
+        "name": "eligible_entities",
+        "type": "string",
+        "description": "可申报的企业类型、规模、注册地或行业范围"
+      },
+      {
+        "name": "certification_conditions",
+        "type": "string",
+        "description": "认定条件或评价指标，如研发投入、知识产权、营收、人员比例等要求"
+      },
+      {
+        "name": "materials",
+        "type": "array",
+        "description": "申报所需材料清单，逐项列出"
+      },
+      {
+        "name": "deadline",
+        "type": "date",
+        "description": "申报截止日期，归一化为 YYYY-MM-DD；原文为起止区间时取区间结束日期，不要把起始日期或受理开始日期当作截止日期"
+      },
+      {
+        "name": "deadline_raw",
+        "type": "string",
+        "description": "截止时间的原文表述"
+      },
+      {
+        "name": "validity_period",
+        "type": "string",
+        "description": "资质有效期、复审周期或动态管理期限"
+      },
+      {
+        "name": "review_requirement",
+        "type": "string",
+        "description": "复审、复核、抽查或动态管理要求"
+      },
+      {
+        "name": "benefits",
+        "type": "string",
+        "description": "认定后可享受的优惠、奖励或支持政策"
+      },
+      {
+        "name": "application_channel",
+        "type": "string",
+        "description": "申报渠道、系统名称或网址"
+      }
+    ],
+    "funding_subsidy": [
+      {
+        "name": "subsidy_name",
+        "type": "string",
+        "description": "补贴、奖补、贴息、资助或奖励项目的正式名称"
+      },
+      {
+        "name": "issuing_authority",
+        "type": "string",
+        "description": "发布或组织申报的单位"
+      },
+      {
+        "name": "funding_type",
+        "type": "string",
+        "description": "资金类型，如财政补贴、奖补、贴息、资助、奖励、专项资金"
+      },
+      {
+        "name": "funding_amount",
+        "type": "string",
+        "description": "补贴金额、资助额度或奖励金额"
+      },
+      {
+        "name": "funding_standard",
+        "type": "string",
+        "description": "补助标准、计算方式或支持比例，如“按实际投入的30%给予补助”"
+      },
+      {
+        "name": "eligible_entities",
+        "type": "string",
+        "description": "可申报的对象，如企业、个人、机构及其规模或行业范围"
+      },
+      {
+        "name": "subsidy_conditions",
+        "type": "string",
+        "description": "申报条件或兑现条件"
+      },
+      {
+        "name": "deadline",
+        "type": "date",
+        "description": "申报或兑现截止日期，归一化为 YYYY-MM-DD；原文为起止区间时取区间结束日期，不要把起始日期或受理开始日期当作截止日期"
+      },
+      {
+        "name": "deadline_raw",
+        "type": "string",
+        "description": "截止时间的原文表述"
+      },
+      {
+        "name": "materials",
+        "type": "array",
+        "description": "申报所需材料清单，逐项列出"
+      },
+      {
+        "name": "application_channel",
+        "type": "string",
+        "description": "申报渠道、系统名称或网址"
+      },
+      {
+        "name": "contact",
+        "type": "string",
+        "description": "联系人及联系电话"
+      }
+    ],
+    "industry_policy": [
+      {
+        "name": "policy_name",
+        "type": "string",
+        "description": "政策文件、规划、实施意见或管理办法的正式名称"
+      },
+      {
+        "name": "issuing_authority",
+        "type": "string",
+        "description": "发布机关或联合发文单位"
+      },
+      {
+        "name": "document_number",
+        "type": "string",
+        "description": "政策文号，如“国办发〔2026〕1号”；原文没有则 null"
+      },
+      {
+        "name": "policy_type",
+        "type": "string",
+        "description": "政策类型，如实施意见、管理办法、行动计划、规划、标准规范、试点方案"
+      },
+      {
+        "name": "effective_date",
+        "type": "date",
+        "description": "施行或生效日期，归一化为 YYYY-MM-DD；没有明确日期则 null"
+      },
+      {
+        "name": "validity_period",
+        "type": "string",
+        "description": "有效期或执行期限的原文表述，如“自2026年1月1日起施行，有效期5年”"
+      },
+      {
+        "name": "applicable_scope",
+        "type": "string",
+        "description": "适用的地区、行业、主体或情形"
+      },
+      {
+        "name": "key_measures",
+        "type": "array",
+        "description": "政策提出的主要举措、重点任务或支持措施，逐项列出"
+      },
+      {
+        "name": "target_industries",
+        "type": "array",
+        "description": "政策明确支持或涉及的行业领域、技术方向，逐项列出"
+      }
+    ],
+    "project_application": [
+      {
+        "name": "program_name",
+        "type": "string",
+        "description": "申报/征集的项目名称或计划名称"
+      },
+      {
+        "name": "issuing_authority",
+        "type": "string",
+        "description": "发布或组织申报的单位"
+      },
+      {
+        "name": "eligible_applicants",
+        "type": "string",
+        "description": "申报主体资格，如企业、高校、科研院所"
+      },
+      {
+        "name": "materials",
+        "type": "array",
+        "description": "申报所需材料清单，逐项列出"
+      },
+      {
+        "name": "deadline",
+        "type": "date",
+        "description": "申报截止日期，归一化为 YYYY-MM-DD；原文为起止区间时取区间结束日期，不要把起始日期或受理开始日期当作截止日期"
+      },
+      {
+        "name": "deadline_raw",
+        "type": "string",
+        "description": "截止时间的原文表述，如「自发布之日起30日内」"
+      },
+      {
+        "name": "funding_amount",
+        "type": "string",
+        "description": "资助金额或支持额度"
+      },
+      {
+        "name": "focus_areas",
+        "type": "array",
+        "description": "专项扶持的行业领域、技术方向或产业发展方向，逐项列出"
+      },
+      {
+        "name": "application_channel",
+        "type": "string",
+        "description": "申报渠道、系统名称或网址"
+      },
+      {
+        "name": "contact",
+        "type": "string",
+        "description": "联系人及联系电话"
+      }
+    ],
+    "talent_application": [
+      {
+        "name": "talent_program_name",
+        "type": "string",
+        "description": "人才计划、人才项目或评选活动的正式名称"
+      },
+      {
+        "name": "issuing_authority",
+        "type": "string",
+        "description": "发布或组织申报的单位"
+      },
+      {
+        "name": "talent_targets",
+        "type": "string",
+        "description": "面向的人才类别、层次或对象，如领军人才、青年拔尖人才、创新团队"
+      },
+      {
+        "name": "talent_eligibility",
+        "type": "string",
+        "description": "申报条件，如年龄、学历、职称、任职年限、团队组成等要求"
+      },
+      {
+        "name": "benefits",
+        "type": "string",
+        "description": "入选后可享受的支持措施、待遇或政策，如安家补贴、科研经费、编制保障"
+      },
+      {
+        "name": "funding_amount",
+        "type": "string",
+        "description": "资助、补贴或奖励金额/额度"
+      },
+      {
+        "name": "deadline",
+        "type": "date",
+        "description": "申报截止日期，归一化为 YYYY-MM-DD；原文为起止区间时取区间结束日期，不要把起始日期或受理开始日期当作截止日期"
+      },
+      {
+        "name": "deadline_raw",
+        "type": "string",
+        "description": "截止时间的原文表述，如“自发布之日起30日内”"
+      },
+      {
+        "name": "materials",
+        "type": "array",
+        "description": "申报所需材料清单，逐项列出"
+      },
+      {
+        "name": "application_channel",
+        "type": "string",
+        "description": "申报渠道、系统名称或网址"
+      },
+      {
+        "name": "contact",
+        "type": "string",
+        "description": "联系人及联系电话"
+      }
+    ]
+  },
+  "value_rubric_source": "app/vocab/value_rubrics.json",
+  "source_vocab_files": [
+    "app/vocab/categories.json",
+    "app/vocab/industries.json",
+    "app/vocab/tags.json",
+    "app/vocab/value_rubrics.json",
+    "app/vocab/schemas/*.json"
+  ]
+}

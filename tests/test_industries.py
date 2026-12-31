@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
+from dataclasses import replace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -13,10 +15,19 @@ from app.llm import LLMError
 from app.main import create_app
 from app.settings import load_settings
 from app.tagging import (
+    CATEGORY_SYSTEM_PROMPT,
+    CLASSIFY_SYSTEM_PROMPT,
+    FALLBACK_CATEGORY,
     FALLBACK_INDUSTRY,
+    INDUSTRY_SYSTEM_PROMPT,
+    CategoryHit,
+    IndustryHit,
+    category_with_rules,
+    classify_article_and_industry,
     classify_industry,
     industry_with_llm,
     industry_with_rules,
+    load_categories,
     load_industries,
 )
 
@@ -128,6 +139,295 @@ def test_classify_industry_falls_back_to_rules_when_llm_fails():
     )
     assert hit.industry_id == "biomedicine"
     assert hit.engine == "rules"
+
+
+class _RecordingLLM:
+    def __init__(self, payload, *, available=True):
+        self.payload = payload
+        self.available = available
+        self.calls = []
+
+    def chat_json(self, system, user, **kwargs):
+        self.calls.append((system, user))
+        if isinstance(self.payload, Exception):
+            raise self.payload
+        return self.payload
+
+
+def _combo_vocab():
+    settings = load_settings()
+    _, categories = load_categories(settings.vocab_dir)
+    _, industries = load_industries(settings.vocab_dir)
+    return settings, categories, industries
+
+
+def test_combined_classification_single_llm_call_and_both_dimensions():
+    settings, categories, industries = _combo_vocab()
+    llm = _RecordingLLM(
+        {
+            "category": {
+                "id": "project_application",
+                "confidence": 0.9,
+                "evidence": "申报通知",
+            },
+            "industry": {"id": "new_energy", "confidence": 0.8, "evidence": "光伏储能"},
+        }
+    )
+    combo = classify_article_and_industry(
+        settings,
+        llm,
+        categories,
+        industries,
+        "关于申报光伏储能项目的通知",
+        "支持光伏储能项目建设。",
+    )
+    assert len(llm.calls) == 1
+    system, prompt = llm.calls[0]
+    assert system == CLASSIFY_SYSTEM_PROMPT
+    assert "可选大类" in prompt and "可选行业" in prompt
+    assert "project_application" in prompt and "new_energy" in prompt
+    assert prompt.count("新闻标题：") == 1
+    assert prompt.count("<article>") == 1
+    assert combo.category == CategoryHit("project_application", 0.9, "申报通知", "llm")
+    assert combo.industry == IndustryHit("new_energy", 0.8, "光伏储能", "llm")
+
+
+def test_combined_classification_truncates_body_by_settings():
+    settings = replace(load_settings(), tag_body_chars=8)
+    _, categories = load_categories(settings.vocab_dir)
+    _, industries = load_industries(settings.vocab_dir)
+    llm = _RecordingLLM(
+        {
+            "category": {"id": "other", "confidence": 0.2, "evidence": ""},
+            "industry": {"id": "other", "confidence": 0.2, "evidence": ""},
+        }
+    )
+    classify_article_and_industry(
+        settings,
+        llm,
+        categories,
+        industries,
+        "标题",
+        "KEEP1234" + "TAILMARKER" * 20,
+    )
+    prompt = llm.calls[0][1]
+    assert "KEEP1234" in prompt
+    assert "TAILMARKER" not in prompt
+
+
+def test_combined_invalid_id_only_falls_back_its_own_dimension(caplog):
+    settings, categories, industries = _combo_vocab()
+    llm = _RecordingLLM(
+        {
+            "category": {"id": "invented_category", "confidence": 0.9, "evidence": "伪造"},
+            "industry": {"id": "new_energy", "confidence": 0.7, "evidence": "光伏"},
+        }
+    )
+    with caplog.at_level(logging.WARNING, logger="news_insight.tagging"):
+        combo = classify_article_and_industry(
+            settings, llm, categories, industries, "光伏项目", "支持光伏"
+        )
+    assert len(llm.calls) == 1
+    assert combo.category == CategoryHit(FALLBACK_CATEGORY, 0.0, "", "llm")
+    assert combo.industry == IndustryHit("new_energy", 0.7, "光伏", "llm")
+    assert any("invented_category" in r.getMessage() for r in caplog.records)
+
+    caplog.clear()
+    llm2 = _RecordingLLM(
+        {
+            "category": {"id": "project_application", "confidence": 0.9, "evidence": "申报"},
+            "industry": {"id": "invented_industry", "confidence": 0.8, "evidence": "伪造"},
+        }
+    )
+    with caplog.at_level(logging.WARNING, logger="news_insight.tagging"):
+        combo2 = classify_article_and_industry(
+            settings, llm2, categories, industries, "申报通知", "项目申报"
+        )
+    assert len(llm2.calls) == 1
+    assert combo2.category == CategoryHit("project_application", 0.9, "申报", "llm")
+    assert combo2.industry == IndustryHit(FALLBACK_INDUSTRY, 0.0, "", "llm")
+    assert any("invented_industry" in r.getMessage() for r in caplog.records)
+
+
+def test_combined_empty_or_missing_id_and_missing_field_are_silent_llm_fallbacks(caplog):
+    settings, categories, industries = _combo_vocab()
+    valid_category = {"id": "project_application", "confidence": 0.9, "evidence": "申报"}
+    valid_industry = {"id": "new_energy", "confidence": 0.8, "evidence": "光伏"}
+    cases = [
+        (
+            {"category": {"id": "", "confidence": 0.9}, "industry": valid_industry},
+            CategoryHit(FALLBACK_CATEGORY, 0.0, "", "llm"),
+            IndustryHit("new_energy", 0.8, "光伏", "llm"),
+        ),
+        (
+            {"category": valid_category, "industry": {}},
+            CategoryHit("project_application", 0.9, "申报", "llm"),
+            IndustryHit(FALLBACK_INDUSTRY, 0.0, "", "llm"),
+        ),
+        (
+            {"category": valid_category},
+            CategoryHit("project_application", 0.9, "申报", "llm"),
+            IndustryHit(FALLBACK_INDUSTRY, 0.0, "", "llm"),
+        ),
+        (
+            {"industry": valid_industry},
+            CategoryHit(FALLBACK_CATEGORY, 0.0, "", "llm"),
+            IndustryHit("new_energy", 0.8, "光伏", "llm"),
+        ),
+    ]
+    for payload, expected_category, expected_industry in cases:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="news_insight.tagging"):
+            combo = classify_article_and_industry(
+                settings, _RecordingLLM(payload), categories, industries, "标题", "正文"
+            )
+        assert combo.category == expected_category
+        assert combo.industry == expected_industry
+        assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
+
+def test_combined_confidence_clamped_evidence_truncated_and_defaults():
+    settings, categories, industries = _combo_vocab()
+    long_evidence = "证" * 260
+    llm = _RecordingLLM(
+        {
+            "category": {"id": "project_application", "confidence": 7, "evidence": long_evidence},
+            "industry": {"id": "new_energy", "confidence": -2, "evidence": "据" * 240},
+        }
+    )
+    combo = classify_article_and_industry(
+        settings, llm, categories, industries, "项目申报", "光伏"
+    )
+    assert combo.category.confidence == 1.0
+    assert combo.industry.confidence == 0.0
+    assert combo.category.evidence == long_evidence[:200]
+    assert len(combo.category.evidence) == 200
+    assert len(combo.industry.evidence) == 200
+
+    for bad_conf in ("not-a-number", None, []):
+        llm2 = _RecordingLLM(
+            {
+                "category": {"id": "project_application"},
+                "industry": {
+                    "id": "new_energy",
+                    "confidence": bad_conf,
+                    "evidence": 12345,
+                },
+            }
+        )
+        combo2 = classify_article_and_industry(
+            settings, llm2, categories, industries, "标题", "正文"
+        )
+        assert combo2.category.confidence == 0.6
+        assert combo2.category.evidence == ""
+        assert combo2.industry.confidence == 0.6
+        assert combo2.industry.evidence == "12345"
+
+
+def test_combined_non_dict_payload_and_dimension_fall_back_isolated():
+    settings, categories, industries = _combo_vocab()
+    for payload in (None, "oops", ["not", "dict"]):
+        llm = _RecordingLLM(payload)
+        combo = classify_article_and_industry(
+            settings, llm, categories, industries, "标题", "正文"
+        )
+        assert len(llm.calls) == 1
+        assert combo.category == CategoryHit(FALLBACK_CATEGORY, 0.0, "", "llm")
+        assert combo.industry == IndustryHit(FALLBACK_INDUSTRY, 0.0, "", "llm")
+
+    llm = _RecordingLLM(
+        {
+            "category": "project_application",
+            "industry": {"id": "new_energy", "confidence": 0.75, "evidence": "光伏"},
+        }
+    )
+    combo = classify_article_and_industry(
+        settings, llm, categories, industries, "标题", "正文"
+    )
+    assert combo.category == CategoryHit(FALLBACK_CATEGORY, 0.0, "", "llm")
+    assert combo.industry == IndustryHit("new_energy", 0.75, "光伏", "llm")
+
+    llm2 = _RecordingLLM(
+        {
+            "category": {"id": "project_application", "confidence": 0.85, "evidence": "申报"},
+            "industry": "new_energy",
+        }
+    )
+    combo2 = classify_article_and_industry(
+        settings, llm2, categories, industries, "标题", "正文"
+    )
+    assert combo2.category == CategoryHit("project_application", 0.85, "申报", "llm")
+    assert combo2.industry == IndustryHit(FALLBACK_INDUSTRY, 0.0, "", "llm")
+
+
+def test_combined_llm_error_uses_rules_for_both_with_single_request():
+    settings, categories, industries = _combo_vocab()
+    llm = _RecordingLLM(LLMError("boom"))
+    title = "关于光伏储能项目申报的通知"
+    body = "支持光伏储能项目建设。"
+    combo = classify_article_and_industry(
+        settings, llm, categories, industries, title, body
+    )
+    assert len(llm.calls) == 1
+    assert combo.category == category_with_rules(
+        categories, title, body, body_chars=settings.tag_body_chars
+    )
+    assert combo.industry == industry_with_rules(
+        industries, title, body, body_chars=settings.tag_body_chars
+    )
+    assert combo.category.engine == "rules"
+    assert combo.industry.engine == "rules"
+    assert combo.category.category_id == "project_application"
+    assert combo.industry.industry_id == "new_energy"
+
+
+def test_combined_unavailable_llm_uses_rules_without_request():
+    settings, categories, industries = _combo_vocab()
+
+    class _UnavailableLLM:
+        available = False
+
+        def chat_json(self, *_args, **_kwargs):
+            raise AssertionError("不可用时不应请求模型")
+
+    title = "关于光伏储能项目申报的通知"
+    body = "支持光伏储能项目建设。"
+    combo = classify_article_and_industry(
+        settings, _UnavailableLLM(), categories, industries, title, body
+    )
+    assert combo.category == category_with_rules(
+        categories, title, body, body_chars=settings.tag_body_chars
+    )
+    assert combo.industry == industry_with_rules(
+        industries, title, body, body_chars=settings.tag_body_chars
+    )
+    assert combo.category.engine == "rules"
+    assert combo.industry.engine == "rules"
+
+
+def test_combined_single_dimension_falls_back_to_legacy_path():
+    settings, categories, industries = _combo_vocab()
+    llm = _RecordingLLM(
+        {"category": "project_application", "confidence": 0.8, "evidence": "申报"}
+    )
+    combo = classify_article_and_industry(
+        settings, llm, categories, [], "项目申报通知", "正文"
+    )
+    assert len(llm.calls) == 1
+    assert llm.calls[0][0] == CATEGORY_SYSTEM_PROMPT
+    assert combo.category == CategoryHit("project_application", 0.8, "申报", "llm")
+    assert combo.industry == IndustryHit("", 0.0, "", "none")
+
+    llm2 = _RecordingLLM(
+        {"industry": "new_energy", "confidence": 0.8, "evidence": "光伏"}
+    )
+    combo2 = classify_article_and_industry(
+        settings, llm2, [], industries, "光伏项目", "正文"
+    )
+    assert len(llm2.calls) == 1
+    assert llm2.calls[0][0] == INDUSTRY_SYSTEM_PROMPT
+    assert combo2.category == CategoryHit("", 0.0, "", "none")
+    assert combo2.industry == IndustryHit("new_energy", 0.8, "光伏", "llm")
 
 
 def test_save_analysis_persists_industry_and_set_industry_does_not_overwrite():

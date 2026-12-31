@@ -1,0 +1,788 @@
+{
+  "schema_version": "gold-1",
+  "dataset": "wp1-gold-private-holdout",
+  "rules_version": "wp1-gold-rules-1",
+  "tool_version": "wp1-gold-collect-1",
+  "seed": 20261230,
+  "sample_count": 600,
+  "source_count": 50,
+  "split_counts": {
+    "train": 347,
+    "dev": 120,
+    "test": 133
+  },
+  "stratum_counts": {
+    "category": {
+      "enterprise_certification": 70,
+      "funding_subsidy": 75,
+      "industry_policy": 108,
+      "other": 172,
+      "project_application": 109,
+      "talent_application": 66
+    },
+    "length_bucket": {
+      "long": 193,
+      "medium": 239,
+      "short": 168
+    },
+    "html_noise": {
+      "high": 294,
+      "low": 55,
+      "medium": 251
+    },
+    "content_quality": {
+      "clean": 457,
+      "noisy": 37,
+      "partial": 106
+    },
+    "time_band": {
+      "far_pre2026": 59,
+      "mid_2026jan_sep": 40,
+      "near_2026q4": 501
+    }
+  },
+  "category_by_time_band": {
+    "far_pre2026": {
+      "funding_subsidy": 13,
+      "project_application": 14,
+      "talent_application": 32
+    },
+    "mid_2026jan_sep": {
+      "enterprise_certification": 10,
+      "funding_subsidy": 17,
+      "industry_policy": 3,
+      "other": 6,
+      "project_application": 1,
+      "talent_application": 3
+    },
+    "near_2026q4": {
+      "enterprise_certification": 60,
+      "funding_subsidy": 45,
+      "industry_policy": 105,
+      "other": 166,
+      "project_application": 94,
+      "talent_application": 31
+    }
+  },
+  "category_by_split": {
+    "train": {
+      "enterprise_certification": 46,
+      "funding_subsidy": 41,
+      "industry_policy": 75,
+      "other": 98,
+      "project_application": 70,
+      "talent_application": 17
+    },
+    "dev": {
+      "enterprise_certification": 14,
+      "funding_subsidy": 19,
+      "industry_policy": 14,
+      "other": 41,
+      "project_application": 16,
+      "talent_application": 16
+    },
+    "test": {
+      "enterprise_certification": 10,
+      "funding_subsidy": 15,
+      "industry_policy": 19,
+      "other": 33,
+      "project_application": 23,
+      "talent_application": 33
+    }
+  },
+  "time_band_by_split": {
+    "train": {
+      "mid_2026jan_sep": 39,
+      "near_2026q4": 308
+    },
+    "dev": {
+      "near_2026q4": 120
+    },
+    "test": {
+      "far_pre2026": 59,
+      "mid_2026jan_sep": 1,
+      "near_2026q4": 73
+    }
+  },
+  "source_sample_counts": {
+    "src-00559ee35c": 1,
+    "src-0d6921918d": 17,
+    "src-105bccbf62": 60,
+    "src-13dfd5225c": 1,
+    "src-1d0a4c352a": 9,
+    "src-1e47eb22bb": 7,
+    "src-1f06118502": 6,
+    "src-207e574f02": 9,
+    "src-2d62c480d7": 60,
+    "src-3a5d2d2f2d": 10,
+    "src-3c4dbb30d7": 3,
+    "src-4b08d11513": 24,
+    "src-4f3b70687b": 8,
+    "src-50cb90eb14": 4,
+    "src-52556428a3": 60,
+    "src-5366aca75e": 1,
+    "src-5d29d1ff63": 9,
+    "src-5d5349a110": 16,
+    "src-5fb0f742cb": 2,
+    "src-602078b34e": 17,
+    "src-65d7b47236": 12,
+    "src-6fc753eff6": 11,
+    "src-722750a71a": 6,
+    "src-7bfacf4ca4": 1,
+    "src-7c0278f82b": 12,
+    "src-8d5ac7b03f": 7,
+    "src-8d89090c9f": 2,
+    "src-94e6b73a17": 1,
+    "src-99c0545a9e": 15,
+    "src-9c64351a85": 2,
+    "src-a2feebc1c9": 19,
+    "src-a8fca7c13d": 2,
+    "src-b0728e141e": 1,
+    "src-b14c25c5fc": 7,
+    "src-b5ba729d86": 1,
+    "src-ba80dbcf46": 5,
+    "src-c435946826": 8,
+    "src-cfb893da21": 28,
+    "src-d09ea63ef5": 9,
+    "src-d4f249616e": 2,
+    "src-d6d39392ed": 1,
+    "src-d7ab8ea6e8": 1,
+    "src-dda6dc40db": 1,
+    "src-dfb39c56fe": 7,
+    "src-e4c977fc7c": 18,
+    "src-eaaf59fa55": 1,
+    "src-ef5c927ba0": 60,
+    "src-efafb00955": 12,
+    "src-f36bdbf19e": 15,
+    "src-f59636abeb": 9
+  },
+  "source_availability": {
+    "src-602078b34e": {
+      "raw_rows": 23,
+      "unique_hashes_available": 23,
+      "deduped_pool_size": 23,
+      "sampled": 17,
+      "split": "test",
+      "selection_class": "quota_allocated"
+    },
+    "src-1e47eb22bb": {
+      "raw_rows": 7,
+      "unique_hashes_available": 7,
+      "deduped_pool_size": 7,
+      "sampled": 7,
+      "split": "train",
+      "selection_class": "low_volume_full_coverage"
+    },
+    "src-5366aca75e": {
+      "raw_rows": 1,
+      "unique_hashes_available": 1,
+      "deduped_pool_size": 1,
+      "sampled": 1,
+      "split": "train",
+      "selection_class": "low_volume_full_coverage"
+    },
+    "src-00559ee35c": {
+      "raw_rows": 1,
+      "unique_hashes_available": 1,
+      "deduped_pool_size": 1,
+      "sampled": 1,
+      "split": "test",
+      "selection_class": "low_volume_full_coverage"
+    },
+    "src-7bfacf4ca4": {
+      "raw_rows": 1,
+      "unique_hashes_available": 1,
+      "deduped_pool_size": 1,
+      "sampled": 1,
+      "split": "train",
+      "selection_class": "low_volume_full_coverage"
+    },
+    "src-94e6b73a17": {
+      "raw_rows": 1,
+      "unique_hashes_available": 1,
+      "deduped_pool_size": 1,
+      "sampled": 1,
+      "split": "train",
+      "selection_class": "low_volume_full_coverage"
+    },
+    "src-50cb90eb14": {
+      "raw_rows": 4,
+      "unique_hashes_available": 4,
+      "deduped_pool_size": 4,
+      "sampled": 4,
+      "split": "train",
+      "selection_class": "low_volume_full_coverage"
+    },
+    "src-a8fca7c13d": {
+      "raw_rows": 2,
+      "unique_hashes_available": 2,
+      "deduped_pool_size": 2,
+      "sampled": 2,
+      "split": "train",
+      "selection_class": "low_volume_full_coverage"
+    },
+    "src-dfb39c56fe": {
+      "raw_rows": 10,
+      "unique_hashes_available": 10,
+      "deduped_pool_size": 10,
+      "sampled": 7,
+      "split": "train",
+      "selection_class": "quota_allocated"
+    },
+    "src-207e574f02": {
+      "raw_rows": 9,
+      "unique_hashes_available": 9,
+      "deduped_pool_size": 9,
+      "sampled": 9,
+      "split": "test",
+      "selection_class": "low_volume_full_coverage"
+    },
+    "src-722750a71a": {
+      "raw_rows": 6,
+      "unique_hashes_available": 6,
+      "deduped_pool_size": 6,
+      "sampled": 6,
+      "split": "train",
+      "selection_class": "low_volume_full_coverage"
+    },
+    "src-ef5c927ba0": {
+      "raw_rows": 234,
+      "unique_hashes_available": 233,
+      "deduped_pool_size": 233,
+      "sampled": 60,
+      "split": "train",
+      "selection_class": "quota_allocated"
+    },
+    "src-d4f249616e": {
+      "raw_rows": 2,
+      "unique_hashes_available": 2,
+      "deduped_pool_size": 2,
+      "sampled": 2,
+      "split": "train",
+      "selection_class": "low_volume_full_coverage"
+    },
+    "src-65d7b47236": {
+      "raw_rows": 16,
+      "unique_hashes_available": 16,
+      "deduped_pool_size": 16,
+      "sampled": 12,
+      "split": "dev",
+      "selection_class": "quota_allocated"
+    },
+    "src-a2feebc1c9": {
+      "raw_rows": 25,
+      "unique_hashes_available": 25,
+      "deduped_pool_size": 25,
+      "sampled": 19,
+      "split": "test",
+      "selection_class": "quota_allocated"
+    },
+    "src-3a5d2d2f2d": {
+      "raw_rows": 15,
+      "unique_hashes_available": 15,
+      "deduped_pool_size": 14,
+      "sampled": 10,
+      "split": "train",
+      "selection_class": "quota_allocated"
+    },
+    "src-cfb893da21": {
+      "raw_rows": 38,
+      "unique_hashes_available": 37,
+      "deduped_pool_size": 37,
+      "sampled": 28,
+      "split": "train",
+      "selection_class": "quota_allocated"
+    },
+    "src-99c0545a9e": {
+      "raw_rows": 21,
+      "unique_hashes_available": 21,
+      "deduped_pool_size": 21,
+      "sampled": 15,
+      "split": "train",
+      "selection_class": "quota_allocated"
+    },
+    "src-13dfd5225c": {
+      "raw_rows": 1,
+      "unique_hashes_available": 1,
+      "deduped_pool_size": 1,
+      "sampled": 1,
+      "split": "train",
+      "selection_class": "low_volume_full_coverage"
+    },
+    "src-0d6921918d": {
+      "raw_rows": 23,
+      "unique_hashes_available": 23,
+      "deduped_pool_size": 23,
+      "sampled": 17,
+      "split": "train",
+      "selection_class": "quota_allocated"
+    },
+    "src-2d62c480d7": {
+      "raw_rows": 5060,
+      "unique_hashes_available": 3555,
+      "deduped_pool_size": 3555,
+      "sampled": 60,
+      "split": "dev",
+      "selection_class": "quota_allocated"
+    },
+    "src-d7ab8ea6e8": {
+      "raw_rows": 1,
+      "unique_hashes_available": 1,
+      "deduped_pool_size": 1,
+      "sampled": 1,
+      "split": "train",
+      "selection_class": "low_volume_full_coverage"
+    },
+    "src-d6d39392ed": {
+      "raw_rows": 1,
+      "unique_hashes_available": 1,
+      "deduped_pool_size": 1,
+      "sampled": 1,
+      "split": "dev",
+      "selection_class": "low_volume_full_coverage"
+    },
+    "src-1f06118502": {
+      "raw_rows": 6,
+      "unique_hashes_available": 6,
+      "deduped_pool_size": 6,
+      "sampled": 6,
+      "split": "dev",
+      "selection_class": "low_volume_full_coverage"
+    },
+    "src-e4c977fc7c": {
+      "raw_rows": 24,
+      "unique_hashes_available": 24,
+      "deduped_pool_size": 24,
+      "sampled": 18,
+      "split": "dev",
+      "selection_class": "quota_allocated"
+    },
+    "src-8d5ac7b03f": {
+      "raw_rows": 10,
+      "unique_hashes_available": 10,
+      "deduped_pool_size": 10,
+      "sampled": 7,
+      "split": "dev",
+      "selection_class": "quota_allocated"
+    },
+    "src-f36bdbf19e": {
+      "raw_rows": 22,
+      "unique_hashes_available": 22,
+      "deduped_pool_size": 20,
+      "sampled": 15,
+      "split": "test",
+      "selection_class": "quota_allocated"
+    },
+    "src-6fc753eff6": {
+      "raw_rows": 15,
+      "unique_hashes_available": 15,
+      "deduped_pool_size": 15,
+      "sampled": 11,
+      "split": "train",
+      "selection_class": "quota_allocated"
+    },
+    "src-3c4dbb30d7": {
+      "raw_rows": 3,
+      "unique_hashes_available": 3,
+      "deduped_pool_size": 3,
+      "sampled": 3,
+      "split": "train",
+      "selection_class": "low_volume_full_coverage"
+    },
+    "src-ba80dbcf46": {
+      "raw_rows": 8,
+      "unique_hashes_available": 8,
+      "deduped_pool_size": 5,
+      "sampled": 5,
+      "split": "train",
+      "selection_class": "low_volume_full_coverage"
+    },
+    "src-4f3b70687b": {
+      "raw_rows": 11,
+      "unique_hashes_available": 11,
+      "deduped_pool_size": 11,
+      "sampled": 8,
+      "split": "test",
+      "selection_class": "quota_allocated"
+    },
+    "src-b5ba729d86": {
+      "raw_rows": 1,
+      "unique_hashes_available": 1,
+      "deduped_pool_size": 1,
+      "sampled": 1,
+      "split": "test",
+      "selection_class": "low_volume_full_coverage"
+    },
+    "src-8d89090c9f": {
+      "raw_rows": 2,
+      "unique_hashes_available": 2,
+      "deduped_pool_size": 2,
+      "sampled": 2,
+      "split": "test",
+      "selection_class": "low_volume_full_coverage"
+    },
+    "src-9c64351a85": {
+      "raw_rows": 3,
+      "unique_hashes_available": 3,
+      "deduped_pool_size": 2,
+      "sampled": 2,
+      "split": "train",
+      "selection_class": "low_volume_full_coverage"
+    },
+    "src-5d29d1ff63": {
+      "raw_rows": 12,
+      "unique_hashes_available": 12,
+      "deduped_pool_size": 12,
+      "sampled": 9,
+      "split": "train",
+      "selection_class": "quota_allocated"
+    },
+    "src-eaaf59fa55": {
+      "raw_rows": 1,
+      "unique_hashes_available": 1,
+      "deduped_pool_size": 1,
+      "sampled": 1,
+      "split": "train",
+      "selection_class": "low_volume_full_coverage"
+    },
+    "src-5fb0f742cb": {
+      "raw_rows": 2,
+      "unique_hashes_available": 2,
+      "deduped_pool_size": 2,
+      "sampled": 2,
+      "split": "train",
+      "selection_class": "low_volume_full_coverage"
+    },
+    "src-7c0278f82b": {
+      "raw_rows": 18,
+      "unique_hashes_available": 18,
+      "deduped_pool_size": 17,
+      "sampled": 12,
+      "split": "train",
+      "selection_class": "quota_allocated"
+    },
+    "src-b0728e141e": {
+      "raw_rows": 1,
+      "unique_hashes_available": 1,
+      "deduped_pool_size": 1,
+      "sampled": 1,
+      "split": "test",
+      "selection_class": "low_volume_full_coverage"
+    },
+    "src-c435946826": {
+      "raw_rows": 11,
+      "unique_hashes_available": 11,
+      "deduped_pool_size": 11,
+      "sampled": 8,
+      "split": "train",
+      "selection_class": "quota_allocated"
+    },
+    "src-f59636abeb": {
+      "raw_rows": 12,
+      "unique_hashes_available": 12,
+      "deduped_pool_size": 12,
+      "sampled": 9,
+      "split": "train",
+      "selection_class": "quota_allocated"
+    },
+    "src-d09ea63ef5": {
+      "raw_rows": 13,
+      "unique_hashes_available": 13,
+      "deduped_pool_size": 13,
+      "sampled": 9,
+      "split": "train",
+      "selection_class": "quota_allocated"
+    },
+    "src-dda6dc40db": {
+      "raw_rows": 1,
+      "unique_hashes_available": 1,
+      "deduped_pool_size": 1,
+      "sampled": 1,
+      "split": "train",
+      "selection_class": "low_volume_full_coverage"
+    },
+    "src-1d0a4c352a": {
+      "raw_rows": 12,
+      "unique_hashes_available": 12,
+      "deduped_pool_size": 12,
+      "sampled": 9,
+      "split": "train",
+      "selection_class": "quota_allocated"
+    },
+    "src-4b08d11513": {
+      "raw_rows": 32,
+      "unique_hashes_available": 32,
+      "deduped_pool_size": 32,
+      "sampled": 24,
+      "split": "train",
+      "selection_class": "quota_allocated"
+    },
+    "src-efafb00955": {
+      "raw_rows": 16,
+      "unique_hashes_available": 16,
+      "deduped_pool_size": 16,
+      "sampled": 12,
+      "split": "train",
+      "selection_class": "quota_allocated"
+    },
+    "src-105bccbf62": {
+      "raw_rows": 199,
+      "unique_hashes_available": 196,
+      "deduped_pool_size": 196,
+      "sampled": 60,
+      "split": "train",
+      "selection_class": "quota_allocated"
+    },
+    "src-52556428a3": {
+      "raw_rows": 847,
+      "unique_hashes_available": 847,
+      "deduped_pool_size": 840,
+      "sampled": 60,
+      "split": "test",
+      "selection_class": "quota_allocated"
+    },
+    "src-b14c25c5fc": {
+      "raw_rows": 10,
+      "unique_hashes_available": 10,
+      "deduped_pool_size": 10,
+      "sampled": 7,
+      "split": "train",
+      "selection_class": "quota_allocated"
+    },
+    "src-5d5349a110": {
+      "raw_rows": 22,
+      "unique_hashes_available": 22,
+      "deduped_pool_size": 22,
+      "sampled": 16,
+      "split": "dev",
+      "selection_class": "quota_allocated"
+    }
+  },
+  "availability": {
+    "database_stats": [
+      {
+        "label": "db-1",
+        "rows": 6388,
+        "source_count": 49,
+        "overlaps_previous_article_ids": 0
+      },
+      {
+        "label": "db-2",
+        "rows": 475,
+        "source_count": 30,
+        "overlaps_previous_article_ids": 47
+      }
+    ],
+    "union_rows": 6816,
+    "prepared_candidates": 6816,
+    "skipped": {},
+    "unique_content_hashes": 5291,
+    "duplicate_hash_groups": 541,
+    "rows_in_duplicate_groups": 2066,
+    "duplicate_rows_dropped": 1525,
+    "multi_source_duplicate_groups": 14,
+    "coverage_reserved_groups": 2,
+    "source_size_histogram_raw": {
+      "1": 11,
+      "10": 3,
+      "11": 2,
+      "12": 3,
+      "13": 1,
+      "15": 2,
+      "16": 2,
+      "18": 1,
+      "199": 1,
+      "2": 4,
+      "21": 1,
+      "22": 2,
+      "23": 2,
+      "234": 1,
+      "24": 1,
+      "25": 1,
+      "3": 2,
+      "32": 1,
+      "38": 1,
+      "4": 1,
+      "5060": 1,
+      "6": 2,
+      "7": 1,
+      "8": 1,
+      "847": 1,
+      "9": 1
+    },
+    "population_strata": {
+      "total": 6816,
+      "category": {
+        "enterprise_certification": 144,
+        "funding_subsidy": 122,
+        "industry_policy": 611,
+        "other": 4651,
+        "project_application": 1139,
+        "talent_application": 149
+      },
+      "time_band": {
+        "far_pre2026": 827,
+        "mid_2026jan_sep": 235,
+        "near_2026q4": 5754
+      },
+      "length_bucket": {
+        "long": 2102,
+        "medium": 3053,
+        "short": 1661
+      },
+      "html_noise": {
+        "high": 3572,
+        "low": 537,
+        "medium": 2707
+      },
+      "content_quality": {
+        "clean": 5776,
+        "noisy": 46,
+        "partial": 994
+      }
+    },
+    "deduped_population_strata": {
+      "total": 5291,
+      "category": {
+        "enterprise_certification": 142,
+        "funding_subsidy": 111,
+        "industry_policy": 512,
+        "other": 3272,
+        "project_application": 1113,
+        "talent_application": 141
+      },
+      "time_band": {
+        "far_pre2026": 827,
+        "mid_2026jan_sep": 234,
+        "near_2026q4": 4230
+      },
+      "length_bucket": {
+        "long": 1819,
+        "medium": 2372,
+        "short": 1100
+      },
+      "html_noise": {
+        "high": 3067,
+        "low": 112,
+        "medium": 2112
+      },
+      "content_quality": {
+        "clean": 4744,
+        "noisy": 37,
+        "partial": 510
+      }
+    }
+  },
+  "sampling": {
+    "selection_targets": {
+      "category": {
+        "project_application": 100,
+        "industry_policy": 100,
+        "talent_application": 80,
+        "enterprise_certification": 70,
+        "funding_subsidy": 90,
+        "other": 160
+      },
+      "time_band": {
+        "near_2026q4": 510,
+        "mid_2026jan_sep": 40,
+        "far_pre2026": 50
+      },
+      "length_bucket": {
+        "short": 150,
+        "medium": 250,
+        "long": 200
+      },
+      "html_noise": {
+        "low": 120,
+        "medium": 240,
+        "high": 240
+      },
+      "content_quality": {
+        "clean": 400,
+        "noisy": 90,
+        "partial": 110
+      }
+    },
+    "low_volume_source_count": 23,
+    "low_volume_rows_selected": 61,
+    "high_volume_source_count": 27,
+    "high_volume_rows_selected": 539,
+    "max_per_source": 80,
+    "source_targets_by_id": {
+      "src-602078b34e": 17,
+      "src-dfb39c56fe": 7,
+      "src-ef5c927ba0": 60,
+      "src-65d7b47236": 12,
+      "src-a2feebc1c9": 19,
+      "src-3a5d2d2f2d": 10,
+      "src-cfb893da21": 28,
+      "src-99c0545a9e": 15,
+      "src-0d6921918d": 17,
+      "src-2d62c480d7": 60,
+      "src-e4c977fc7c": 18,
+      "src-8d5ac7b03f": 7,
+      "src-f36bdbf19e": 15,
+      "src-6fc753eff6": 11,
+      "src-4f3b70687b": 8,
+      "src-5d29d1ff63": 9,
+      "src-7c0278f82b": 12,
+      "src-c435946826": 8,
+      "src-f59636abeb": 9,
+      "src-d09ea63ef5": 9,
+      "src-1d0a4c352a": 9,
+      "src-4b08d11513": 24,
+      "src-efafb00955": 12,
+      "src-105bccbf62": 60,
+      "src-52556428a3": 60,
+      "src-b14c25c5fc": 7,
+      "src-5d5349a110": 16
+    },
+    "split_assignment": "按来源整组 60/20/20；确定性搜索（4000 trials）兼顾 dev/test 类别≥10 与 test 时间层覆盖，同源不跨 split"
+  },
+  "rules": {
+    "article_hash": "sha256(NFKC-normalized title + chr(31) + NFKC-normalized body)，空白折叠",
+    "length_bucket": {
+      "short": "< 300 chars",
+      "medium": "300-999 chars",
+      "long": "> 999 chars"
+    },
+    "html_noise": {
+      "low": "body_html 非空且标签数 <= 4",
+      "medium": "标签数 5-40",
+      "high": "body_html 为空或标签数 > 40"
+    },
+    "content_quality": {
+      "partial": "正文 < 200 字或结尾截断标记",
+      "noisy": "含替换符/控制符、无中文字符或长 ASCII 串",
+      "clean": "其余"
+    },
+    "time_band": {
+      "near_2026q4": ">= 2026-10-01",
+      "mid_2026jan_sep": "2026-01-01..2026-09-30",
+      "far_pre2026": "< 2026-01-01"
+    },
+    "category_source": "抽样分层取只读分析库既有 category 字段（机器分析元数据，不是人工 gold，也不进入盲标包输入）",
+    "source_pseudonym": "source_id = src- + sha256(private_salt|source)[:10]；盐仅保存在受控本地目录"
+  },
+  "checks": {
+    "min_samples": true,
+    "min_sources": true,
+    "all_six_categories_min_10": true,
+    "all_time_bands_min_10": true,
+    "all_dimension_values_min_10": true,
+    "source_grouped_split": true,
+    "unique_hashes": true,
+    "human_gold_present": false
+  },
+  "status": "pending_manual_annotation",
+  "human_gold_present": false,
+  "annotation_status_counts": {
+    "pending": 600
+  },
+  "manual_annotation_todos": [
+    "两名标注者按 fixtures/eval/wp1-annotation-guide.md 与本地 label-schema 独立盲标（annotator-a / annotator-b）",
+    "第三方仲裁冲突并填写 arbitration/ disagreements",
+    "仅在冻结 test（gold_frozen=true）后运行最终质量评分；未冻结前只能试标"
+  ]
+}

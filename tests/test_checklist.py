@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from app import db
+from app import checklist_service, db
 from app.checklist import MAX_ITEMS, build_checklist, build_with_rules, parse_llm_items
 from app.llm import LLMError
 from app.pipeline import analyze_batch
@@ -180,44 +180,93 @@ def settings(tmp_path, monkeypatch):
     return load_settings()
 
 
-def test_pipeline_persists_checklist_only_for_applications(settings):
-    analyze_batch(settings, limit=4)
+def _fail_if_checklist_built(*args, **kwargs):
+    raise AssertionError("分析流水线不应调用清单生成器")
+
+
+def _generate_checklist(settings):
+    """显式按需生成（等价于 POST /v1/articles/{id}/checklist），返回 items。"""
     conn = db.connect(settings.db_path)
     try:
-        checked = db.get_checklist(conn, "a1f0c3e2b7d94a51")
-        assert checked is not None
-        assert checked["engine"] == "rules"
-        # 规则引擎只抽 deadline/funding/contact，清单随之只含这几项 + 流程建议
-        texts = [i["text"] for i in checked["items"]]
-        assert any("2026-04-20" in t for t in texts)
-        assert any(t.startswith("核对资助额度") for t in texts)
-        assert any(i["basis"] == "suggested" for i in checked["items"])
-        # 非申报文章不应有清单
-        assert db.get_checklist(conn, "c3a2e5f4d9b06c73") is None
+        detail = db.get_article(conn, "a1f0c3e2b7d94a51")
+        source = checklist_service.checklist_input_from_detail(detail)
+        assert source is not None
+        result = checklist_service.build_for_input(settings, source)
+        items = checklist_service.items_payload(result)
+        db.save_checklist(
+            conn, article_id="a1f0c3e2b7d94a51", engine=result.engine, items=items
+        )
+        return result.engine, items
     finally:
         conn.close()
 
 
-def test_pipeline_regenerates_missing_checklist(settings):
+def test_pipeline_does_not_generate_checklist(settings, monkeypatch):
+    monkeypatch.setattr(checklist_service, "build_for_input", _fail_if_checklist_built)
     analyze_batch(settings, limit=4)
     conn = db.connect(settings.db_path)
     try:
-        db.delete_checklist(conn, "a1f0c3e2b7d94a51")
+        assert db.get_checklist(conn, "a1f0c3e2b7d94a51") is None
+        assert db.get_checklist(conn, "c3a2e5f4d9b06c73") is None
+        assert conn.execute("SELECT COUNT(*) FROM article_checklists").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_on_demand_checklist_uses_rules_engine(settings):
+    analyze_batch(settings, limit=4)
+    engine, items = _generate_checklist(settings)
+    assert engine == "rules"
+    # 规则引擎只抽 deadline/funding/contact，清单随之只含这几项 + 流程建议
+    texts = [i["text"] for i in items]
+    assert any("2026-04-20" in t for t in texts)
+    assert any(t.startswith("核对资助额度") for t in texts)
+    assert any(i["basis"] == "suggested" for i in items)
+
+
+def test_pipeline_does_not_backfill_missing_checklist(settings, monkeypatch):
+    monkeypatch.setattr(checklist_service, "build_for_input", _fail_if_checklist_built)
+    analyze_batch(settings, limit=4)
+    conn = db.connect(settings.db_path)
+    try:
         assert db.get_checklist(conn, "a1f0c3e2b7d94a51") is None
     finally:
         conn.close()
-    # 第二次运行会 skip 已分析文章，但缺失的清单应被补生成
+    # 第二次运行会 skip 已分析文章，且不应补生成缺失的清单
     result = analyze_batch(settings, limit=4)
     assert result["skipped"] == 4
     conn = db.connect(settings.db_path)
     try:
+        assert db.get_checklist(conn, "a1f0c3e2b7d94a51") is None
+    finally:
+        conn.close()
+
+
+def test_force_reanalysis_keeps_project_checklist_and_drops_non_project(settings):
+    analyze_batch(settings, limit=4)
+    _generate_checklist(settings)
+    conn = db.connect(settings.db_path)
+    try:
+        db.save_checklist(
+            conn,
+            article_id="c3a2e5f4d9b06c73",
+            engine="rules",
+            items=[{"text": "应为非申报文章清理", "basis": "suggested", "source_text": ""}],
+        )
+    finally:
+        conn.close()
+    analyze_batch(settings, limit=4, force=True)
+    conn = db.connect(settings.db_path)
+    try:
         assert db.get_checklist(conn, "a1f0c3e2b7d94a51") is not None
+        assert db.get_checklist(conn, "c3a2e5f4d9b06c73") is None
     finally:
         conn.close()
 
 
 def test_checklist_json_corrupt_returns_empty(settings):
     analyze_batch(settings, limit=4)
+    _generate_checklist(settings)
     conn = db.connect(settings.db_path)
     try:
         conn.execute("UPDATE article_checklists SET items_json = 'not-json' WHERE article_id = 'a1f0c3e2b7d94a51'")
