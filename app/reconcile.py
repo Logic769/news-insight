@@ -18,11 +18,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
 
-from app import analysis_contract, db, ingest
+from app import analysis_contract, db, ingest, stage_queue
 from app.settings import load_settings
 
 SAMPLE_LIMIT = 20
 REQUIRED_STAGES = ingest.STAGES_REQUIRED
+AUX_STAGES = ingest.STAGES_AUX
+ALL_STAGES = ingest.ALL_STAGES
 
 
 class ReconcileError(RuntimeError):
@@ -382,10 +384,17 @@ def build_plan(
         key: {"count": 0, "samples": []}
         for key in (
             "missing_in_insight", "hash_mismatch", "stage_incomplete",
-            "queued_stale", "outbox_backlog", "orphan", "legacy",
+            "embedding_missing", "queued_stale", "outbox_backlog", "orphan", "legacy",
         )
     }
     repairs: list[dict[str, Any]] = []
+    stage_counts: dict[str, dict[str, int]] = {
+        stage: {
+            "checked": 0, "missing": 0, "succeeded": 0, "skipped": 0,
+            "failed": 0, "queued": 0, "running": 0, "retryable": 0, "cancelled": 0,
+        }
+        for stage in ALL_STAGES
+    }
     analyzed_rows = {
         str(r["article_id"]): dict(r)
         for r in conn.execute(
@@ -470,8 +479,12 @@ def build_plan(
         stages: dict[str, str] = {}
         missing_stages: list[str] = []
         incomplete_stages: list[str] = []
-        for stage in REQUIRED_STAGES:
+        aux_missing: list[str] = []
+        aux_incomplete: list[str] = []
+        for stage in ALL_STAGES:
             target_version = versions[stage]
+            bucket = stage_counts[stage]
+            bucket["checked"] += 1
             matches = [
                 r for r in candidates_by_stage
                 if r["stage"] == stage
@@ -479,12 +492,34 @@ def build_plan(
                 and not (r["status"] == "skipped" and r["error_category"] == "superseded")
             ]
             if not matches:
-                missing_stages.append(stage)
+                bucket["missing"] += 1
+                if stage in REQUIRED_STAGES:
+                    missing_stages.append(stage)
+                else:
+                    aux_missing.append(stage)
                 continue
             latest = max(matches, key=lambda r: r["updated_at"])
-            stages[stage] = latest["status"]
-            if latest["status"] not in ("succeeded", "skipped"):
-                incomplete_stages.append(stage)
+            stage_status = latest["status"]
+            stages[stage] = stage_status
+            bucket[stage_status] = bucket.get(stage_status, 0) + 1
+            if stage_status not in ("succeeded", "skipped"):
+                if stage in REQUIRED_STAGES:
+                    incomplete_stages.append(stage)
+                else:
+                    aux_incomplete.append(stage)
+        if aux_missing or aux_incomplete:
+            cat_aux = categories["embedding_missing"]
+            cat_aux["count"] += 1
+            _samples_add(
+                cat_aux,
+                {
+                    "article_id": aid,
+                    "source": str(item["source"]),
+                    "missing_stages": aux_missing,
+                    "incomplete_stages": aux_incomplete,
+                    "reason": "aux_stage_missing_or_incomplete",
+                },
+            )
         state = str(arow.get("analysis_state") or "")
         projection_pending = not missing_stages and not incomplete_stages and state not in ("complete", "degraded")
         if row_av != current_av or missing_stages or incomplete_stages or projection_pending:
@@ -618,6 +653,7 @@ def build_plan(
     return {
         "categories": categories,
         "repairs": repairs,
+        "stage_counts": stage_counts,
         "totals": {"findings": total_findings, "repairable": repairable},
         "notes": notes,
         "current_analysis_version": current_av,
@@ -667,6 +703,285 @@ def apply_repairs(
         "replayed": int(counts.get("replayed", 0)),
         "counts": counts,
         "http_status": int(result.get("http_status") or 200),
+    }
+
+
+def _resolve_compensation_targets(
+    conn: sqlite3.Connection,
+    namespace: str,
+    article_ids: list[str],
+    event_ids: list[str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    targets: list[dict[str, Any]] = []
+    missing: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def _add(article_id: str, content_hash: str | None, hash_version: str | None) -> None:
+        if content_hash and hash_version:
+            row = conn.execute(
+                "SELECT * FROM analysis_article_inputs WHERE namespace=? AND article_id=?"
+                " AND content_hash=? AND hash_version=?",
+                (namespace, article_id, content_hash, hash_version),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM analysis_article_inputs WHERE namespace=? AND article_id=?"
+                " ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                (namespace, article_id),
+            ).fetchone()
+        if row is None:
+            entry: dict[str, Any] = {"article_id": article_id, "reason": "input_missing"}
+            if article_id not in {m.get("article_id") for m in missing}:
+                missing.append(entry)
+            return
+        key = (article_id, str(row["content_hash"]), str(row["hash_version"]))
+        if key in seen:
+            return
+        seen.add(key)
+        targets.append(dict(row))
+
+    for event_id in event_ids:
+        ev = conn.execute(
+            "SELECT article_id, content_hash, hash_version FROM ingest_events"
+            " WHERE namespace=? AND event_id=?",
+            (namespace, event_id),
+        ).fetchone()
+        if ev is None:
+            missing.append({"event_id": event_id, "reason": "event_not_found"})
+            continue
+        _add(str(ev["article_id"]), str(ev["content_hash"]), str(ev["hash_version"]))
+    for article_id in article_ids:
+        _add(article_id, None, None)
+    return targets, missing
+
+
+def compensate_stages(
+    conn: sqlite3.Connection,
+    settings: Any,
+    *,
+    namespace: str,
+    article_ids: list[str] | None = None,
+    event_ids: list[str] | None = None,
+    stages: list[str] | None = None,
+    limit: int = 100,
+    apply: bool = False,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Explicit single-item stage compensation (default dry-run).
+
+    Selects only explicitly supplied article ids / event ids (bounded by limit),
+    never scans or re-crawls the whole database. Succeeded/skipped stages are
+    never rerun; a matching completed result is reused instead of paid again.
+    Output never contains body/url/secret values.
+    """
+    try:
+        ns = analysis_contract.validate_namespace(namespace)
+    except ValueError as exc:
+        raise ReconcileError(str(exc)) from exc
+    aids = [str(x).strip() for x in (article_ids or []) if str(x).strip()]
+    eids = [str(x).strip() for x in (event_ids or []) if str(x).strip()]
+    if not aids and not eids:
+        raise ReconcileError("补偿必须显式指定 --ids 或 --event-id（不自动全库重抓）")
+    if int(limit) < 0:
+        raise ReconcileError("limit 不能为负数")
+    selected_stages = [str(s).strip() for s in (stages or []) if str(s).strip()]
+    if not selected_stages:
+        selected_stages = list(AUX_STAGES)
+    for stage in selected_stages:
+        if stage not in ALL_STAGES:
+            raise ReconcileError(f"未知阶段: {stage}")
+    now_dt = now or dt.datetime.now(dt.timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=dt.timezone.utc)
+    now_iso = analysis_contract.format_utc(now_dt)
+    targets, missing = _resolve_compensation_targets(conn, ns, aids, eids)
+    selected_targets = targets[: max(0, int(limit))]
+    versions = ingest.stage_versions(settings)
+    analysis_version = ingest.analysis_version_for(versions)
+    items: list[dict[str, Any]] = []
+    planned = 0
+    written = 0
+    run_id: int | None = None
+    touched_runs: set[int] = set()
+
+    def _ensure_run() -> int:
+        nonlocal run_id
+        if run_id is None:
+            run_id = db.create_analysis_run(
+                conn,
+                trigger="reconcile-compensate",
+                namespace=ns,
+                mode="reconcile",
+                analysis_version=analysis_version,
+                params={"source": "reconcile-compensate"},
+                status="queued",
+                now=now_iso,
+                commit=False,
+            )
+            touched_runs.add(run_id)
+        return run_id
+
+    for target in selected_targets:
+        aid = str(target["article_id"])
+        ch = str(target["content_hash"])
+        hv = str(target["hash_version"])
+        raw_parts = target.get("input_parts_json") or "{}"
+        try:
+            input_parts = json.loads(raw_parts)
+        except (TypeError, ValueError):
+            input_parts = {}
+        if not isinstance(input_parts, dict):
+            input_parts = {}
+        for stage in selected_stages:
+            stage_ver = versions[stage]
+            stage_hash = ingest.stage_input_hash(stage, input_parts, versions)
+            stage_key = analysis_contract.stage_key_for(
+                namespace=ns,
+                article_id=aid,
+                content_hash=ch,
+                hash_version=hv,
+                stage=stage,
+                stage_version=stage_ver,
+            )
+            existing = conn.execute(
+                "SELECT status, error_category, analysis_run_id, result_ref"
+                " FROM analysis_stage_runs WHERE stage_key=?",
+                (stage_key,),
+            ).fetchone()
+            item: dict[str, Any] = {"article_id": aid, "stage": stage, "written": False}
+            if existing is not None:
+                status = str(existing["status"])
+                category = str(existing["error_category"] or "")
+                superseded_skip = status == "skipped" and category == "superseded"
+                if status in ("succeeded", "skipped") and not superseded_skip:
+                    item.update(action="skip", reason="already_complete", status=status)
+                    items.append(item)
+                    continue
+                if status in ("queued", "running", "retryable"):
+                    item.update(action="skip", reason="already_pending", status=status)
+                    items.append(item)
+                    continue
+                planned += 1
+                item.update(action="requeue", reason=f"stage_{status}", status=status)
+                if apply:
+                    comp_run = _ensure_run()
+                    old_run = existing["analysis_run_id"]
+                    link_run = comp_run
+                    if old_run is not None:
+                        run_row = conn.execute(
+                            "SELECT status FROM analysis_runs WHERE id=?", (int(old_run),)
+                        ).fetchone()
+                        if run_row is not None and str(run_row["status"]) in ("queued", "running"):
+                            link_run = int(old_run)
+                    cur = conn.execute(
+                        "UPDATE analysis_stage_runs SET status='queued', error_category=NULL,"
+                        " error_summary='', result_ref=NULL, engine=NULL, model=NULL,"
+                        " prompt_version=NULL, fallback_reason='', degraded=0,"
+                        " lease_owner=NULL, lease_until=NULL, lease_epoch=lease_epoch+1,"
+                        " next_attempt_at=NULL, retry_after_at=NULL, finished_at=NULL,"
+                        " retry_count=0, budget_deferrals=0, updated_at=?, queued_at=?,"
+                        " analysis_run_id=? WHERE stage_key=? AND status=?",
+                        (now_iso, now_iso, int(link_run), stage_key, status),
+                    )
+                    item["written"] = cur.rowcount > 0
+                    item["run_id"] = int(link_run)
+                    if cur.rowcount > 0:
+                        written += 1
+                        touched_runs.add(int(link_run))
+                items.append(item)
+                continue
+            candidates = conn.execute(
+                "SELECT stage_key, status, engine, model, prompt_version, result_ref, degraded"
+                " FROM analysis_stage_runs WHERE namespace=? AND article_id=? AND stage=?"
+                " AND stage_version=? AND stage_input_hash=?"
+                " AND status IN ('succeeded','skipped') AND stage_key<>?"
+                " AND NOT (status='skipped' AND COALESCE(error_category,'')='superseded')"
+                " ORDER BY CASE status WHEN 'succeeded' THEN 0 ELSE 1 END, updated_at DESC LIMIT 20",
+                (ns, aid, stage, stage_ver, stage_hash, stage_key),
+            ).fetchall()
+            candidate = None
+            candidate_ref: str | None = None
+            for cand in candidates:
+                if str(cand["status"]) == "succeeded":
+                    candidate_ref = ingest._resolve_result_key(
+                        conn,
+                        str(cand["stage_key"]),
+                        str(cand["result_ref"]) if cand["result_ref"] else None,
+                        allow_empty=(stage == "embedding"),
+                    )
+                    if candidate_ref is None and stage != "embedding":
+                        continue
+                else:
+                    candidate_ref = (
+                        str(cand["result_ref"]) if cand["result_ref"] else None
+                    )
+                candidate = cand
+                break
+            planned += 1
+            if candidate is not None:
+                item.update(action="reuse", reason="matching_stage_result", reused=True)
+                if apply:
+                    comp_run = _ensure_run()
+                    reused_status = "succeeded" if str(candidate["status"]) == "succeeded" else "skipped"
+                    cur = conn.execute(
+                        "INSERT OR IGNORE INTO analysis_stage_runs (stage_key, namespace,"
+                        " article_id, content_hash, hash_version, input_parts_json, stage,"
+                        " stage_version, analysis_version, stage_input_hash, status, attempt,"
+                        " engine, model, prompt_version, result_ref, analysis_run_id, trace_id,"
+                        " finished_at, updated_at, created_at, queued_at, reuse_of, degraded,"
+                        " fallback_reason, duration_ms)"
+                        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            stage_key, ns, aid, ch, hv, raw_parts, stage, stage_ver,
+                            analysis_version, stage_hash, reused_status, 0, "cache",
+                            str(candidate["model"] or ""), str(candidate["prompt_version"] or ""),
+                            candidate_ref, comp_run, None, now_iso, now_iso,
+                            now_iso, now_iso, str(candidate["stage_key"]),
+                            int(candidate["degraded"] or 0), "stage_reuse", 0,
+                        ),
+                    )
+                    item["written"] = cur.rowcount > 0
+                    item["run_id"] = comp_run
+                    if cur.rowcount > 0:
+                        written += 1
+                items.append(item)
+                continue
+            item.update(action="enqueue", reason="stage_missing")
+            if apply:
+                comp_run = _ensure_run()
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO analysis_stage_runs (stage_key, namespace,"
+                    " article_id, content_hash, hash_version, input_parts_json, stage,"
+                    " stage_version, analysis_version, stage_input_hash, status, attempt,"
+                    " analysis_run_id, trace_id, updated_at, created_at, queued_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        stage_key, ns, aid, ch, hv, raw_parts, stage, stage_ver,
+                        analysis_version, stage_hash, "queued", 0, comp_run, None,
+                        now_iso, now_iso, now_iso,
+                    ),
+                )
+                item["written"] = cur.rowcount > 0
+                item["run_id"] = comp_run
+                if cur.rowcount > 0:
+                    written += 1
+            items.append(item)
+    if apply:
+        for rid in sorted(touched_runs):
+            stage_queue.refresh_run_status(conn, rid, now=now_dt)
+        conn.commit()
+    return {
+        "dry_run": not apply,
+        "apply": bool(apply),
+        "namespace": ns,
+        "stages": selected_stages,
+        "limit": int(limit),
+        "targets": len(selected_targets),
+        "planned": planned,
+        "written": written,
+        "items": items,
+        "missing": missing,
+        "run_id": run_id,
     }
 
 
@@ -765,6 +1080,7 @@ def run_reconcile(
             "totals": plan["totals"],
             "notes": plan["notes"],
             "current_analysis_version": plan["current_analysis_version"],
+            "stage_counts": plan.get("stage_counts", {}),
         }
         return {
             "dry_run": not apply,
@@ -782,6 +1098,7 @@ def run_reconcile(
             "totals": plan_public["totals"],
             "notes": plan_public["notes"],
             "current_analysis_version": plan_public["current_analysis_version"],
+            "stage_counts": plan_public["stage_counts"],
             "applied": applied,
             "started_at": started_at,
             "finished_at": analysis_contract.format_utc(),
@@ -808,6 +1125,8 @@ def _format_table(report: dict[str, Any]) -> str:
     ]
     for name, cat in report["categories"].items():
         lines.append(f"  {name}: {cat['count']}")
+    for stage, counts in (report.get("stage_counts") or {}).items():
+        lines.append(f"  stage[{stage}]: {counts}")
     if report.get("applied"):
         ap = report["applied"]
         lines.append(
@@ -842,6 +1161,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--format", choices=("json", "table"), default="json")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--fail-on-findings", action="store_true")
+    parser.add_argument(
+        "--compensate", action="store_true",
+        help="单项阶段补偿（默认 dry-run）；需显式 --ids 或 --event-id",
+    )
+    parser.add_argument("--ids", default=None, help="逗号分隔的 article_id（补偿）")
+    parser.add_argument("--event-id", action="append", default=None, help="ingest event_id，可重复")
+    parser.add_argument("--stage", action="append", default=None, help="补偿阶段，可重复，默认 embedding")
+    parser.add_argument("--limit", type=int, default=100, help="补偿最多处理的文章数（默认 100）")
     args = parser.parse_args(argv)
     try:
         if args.apply and args.dry_run:
@@ -857,6 +1184,43 @@ def main(argv: list[str] | None = None) -> int:
             args.namespace if args.namespace is not None else analysis_contract.configured_namespace()
         )
         now_dt = dt.datetime.now(dt.timezone.utc)
+        if args.compensate:
+            if args.limit < 0:
+                raise ReconcileError("limit 不能为负数")
+            insight_path = Path(args.insight_db) if args.insight_db else settings.db_path
+            if not insight_path.exists():
+                raise ReconcileError("insight 数据库不存在")
+            ids = [x.strip() for x in (args.ids or "").split(",") if x.strip()]
+            event_ids = [str(x).strip() for x in (args.event_id or []) if str(x).strip()]
+            conn = None
+            try:
+                if args.apply:
+                    conn = db.connect(insight_path, busy_timeout_ms=5000)
+                else:
+                    conn = _ro_connect(insight_path)
+                _require_insight_schema(conn)
+                report = compensate_stages(
+                    conn,
+                    settings,
+                    namespace=namespace,
+                    article_ids=ids,
+                    event_ids=event_ids,
+                    stages=args.stage,
+                    limit=args.limit,
+                    apply=args.apply,
+                    now=now_dt,
+                )
+            except sqlite3.Error as exc:
+                raise ReconcileError(
+                    f"读取/写入 insight 数据库失败: {type(exc).__name__}"
+                ) from exc
+            finally:
+                if conn is not None:
+                    conn.close()
+            print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+            if args.fail_on_findings and report["planned"] > 0:
+                return 1
+            return 0
         if args.from_ or args.to:
             to_dt = _parse_window_bound(args.to, "--to") if args.to else now_dt
             from_dt = (

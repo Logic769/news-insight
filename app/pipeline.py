@@ -5,6 +5,8 @@ from __future__ import annotations
 import inspect
 import logging
 import sqlite3
+import threading
+import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any
@@ -12,17 +14,30 @@ from typing import Any
 from app import (
     analysis_contract,
     db,
+    ingest,
     input_budget,
     model_runtime,
     shadow_results,
+    stage_cache,
     stage_routing,
     telemetry,
     valuation,
 )
-from app.extraction import EXTRACTION_PROMPT_VERSION, extract_article, load_schemas
+from app.extraction import (
+    EXTRACTION_PROMPT_VERSION,
+    ExtractionResult,
+    FieldValue,
+    extract_article,
+    load_schemas,
+)
 from app.llm import LLMBudgetExceeded, LLMClient, LLMError, LLMPauseError
 from app.news_client import NewsClient, UpstreamError
-from app.relevance import RELEVANCE_PROMPT_VERSION, rule_relevance_hit, score_relevance
+from app.relevance import (
+    RELEVANCE_PROMPT_VERSION,
+    RelevanceHit,
+    rule_relevance_hit,
+    score_relevance,
+)
 from app.settings import Settings
 from app.tagging import (
     CATEGORY_PROMPT_VERSION,
@@ -30,6 +45,10 @@ from app.tagging import (
     FALLBACK_CATEGORY,
     INDUSTRY_PROMPT_VERSION,
     TAGGING_PROMPT_VERSION,
+    CategoryHit,
+    ClassificationHit,
+    IndustryHit,
+    TagHit,
     category_with_rules,
     classify_article,
     classify_article_and_industry,
@@ -47,6 +66,245 @@ from app.tagging import (
 LOG = logging.getLogger("news_insight.pipeline")
 
 
+class _LegacyInflight:
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.waiters = 0
+        self.has_result = False
+        self.result: Any = None
+        self.error: BaseException | None = None
+
+
+class _LegacyStageCache:
+    """Legacy analyze_batch stage cache: worker reads are read-only, writes deferred.
+
+    The main thread remains the only SQLite writer: workers may only run
+    read-only lookups on a query_only connection; stores/hit counters are
+    applied on the main connection during persistence. Same-key concurrent
+    executions inside a batch coalesce via an in-process single-flight state.
+    """
+
+    def __init__(self, settings: Settings, namespace: str) -> None:
+        self.settings = settings
+        self.namespace = namespace
+        self.enabled = bool(getattr(settings, "stage_cache_enabled", True)) and int(
+            getattr(settings, "stage_cache_ttl_seconds", 0) or 0
+        ) > 0
+        self.versions: dict[str, str] = ingest.stage_versions(settings) if self.enabled else {}
+        self.schema_versions = {
+            s: stage_cache.stage_schema_version(s, settings)
+            for s in stage_cache.LLM_CACHE_STAGES
+        } if self.enabled else {}
+        self.prompt_versions = {
+            s: stage_cache.stage_prompt_version(s, settings)
+            for s in stage_cache.LLM_CACHE_STAGES
+        } if self.enabled else {}
+        self.model_versions = {
+            s: stage_cache.stage_model_version(s, settings)
+            for s in stage_cache.LLM_CACHE_STAGES
+        } if self.enabled else {}
+        self._local = threading.local()
+        self._conns: list[sqlite3.Connection] = []
+        self._conn_lock = threading.Lock()
+        self._inflight: dict[str, _LegacyInflight] = {}
+        self._inflight_lock = threading.Lock()
+
+    def close(self) -> None:
+        with self._conn_lock:
+            conns, self._conns = self._conns, []
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _conn(self) -> sqlite3.Connection:
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = db.connect(
+                self.settings.db_path,
+                busy_timeout_ms=int(getattr(self.settings, "stage_persist_busy_timeout_ms", 5000) or 5000),
+            )
+            try:
+                conn.execute("PRAGMA query_only=ON")
+            except sqlite3.Error:
+                pass
+            self._local.conn = conn
+            with self._conn_lock:
+                self._conns.append(conn)
+        return conn
+
+    def article_inputs(self, art: Any) -> dict[str, Any]:
+        source = str(getattr(art, "source", "") or "")
+        title = str(getattr(art, "title", "") or "")
+        list_title = str(getattr(art, "list_title", "") or "")
+        content = getattr(art, "content", None)
+        raw_content = getattr(art, "raw_content", None)
+        if content is None and raw_content is None:
+            content = str(getattr(art, "body", "") or "")
+        snap = analysis_contract.compute_analysis_snapshot(
+            namespace=self.namespace,
+            source=source,
+            title=title,
+            list_title=list_title,
+            content=content,
+            raw_content=raw_content,
+            publish_time=getattr(art, "published_at", None),
+            publish_time_utc=getattr(art, "published_at_utc", None),
+        )
+        return {
+            "content_hash": snap["content_hash"],
+            "hash_version": snap["hash_version"],
+            "input_parts": snap["input_parts"],
+        }
+
+    def make_key(
+        self,
+        stage: str,
+        inputs: dict[str, Any],
+        *,
+        article_id: str,
+        source: str,
+        upstream_digest: dict[str, Any] | None = None,
+    ) -> stage_cache.StageCacheKey:
+        versions = self.versions
+        base_input_hash = ingest.stage_input_hash(
+            stage, inputs.get("input_parts") or {}, versions
+        )
+        # Downstream stages depend on real upstream outputs, not just upstream
+        # version constants: bind the per-run dependency digest into the hash.
+        stage_input_hash = analysis_contract.sha256_prefixed(
+            analysis_contract.canonical_json(
+                {
+                    "v": "legacy-stage-input-v2",
+                    "stage": stage,
+                    "article_input_hash": base_input_hash,
+                    "upstream": upstream_digest if upstream_digest is not None else {},
+                }
+            )
+        )
+        return stage_cache.build_cache_key_for_stage(
+            settings=self.settings,
+            stage=stage,
+            content_hash=str(inputs.get("content_hash") or ""),
+            hash_version=str(inputs.get("hash_version") or ""),
+            stage_version=str(versions.get(stage) or ""),
+            schema_version=self.schema_versions.get(stage),
+            prompt_version=self.prompt_versions.get(stage),
+            model_version=self.model_versions.get(stage),
+            namespace=self.namespace,
+            stage_input_hash=stage_input_hash,
+            article_id=article_id,
+            source=source,
+        )
+
+    def run(
+        self,
+        *,
+        stage: str,
+        key: stage_cache.StageCacheKey,
+        article_id: str,
+        title: str,
+        body: str,
+        call: Any,
+        from_payload: Any,
+        pack: Any,
+        ops: list[dict[str, Any]],
+        allow_store: bool = True,
+    ) -> tuple[Any, bool]:
+        if not self.enabled:
+            return call(), False
+        started = time.monotonic()
+        events: list[dict[str, Any]] = []
+        hit = None
+        try:
+            hit = stage_cache.lookup_stage_cache(
+                self._conn(),
+                key=key,
+                article_id=article_id,
+                settings=self.settings,
+                record_event=True,
+                read_only=True,
+                events_out=events,
+            )
+        except Exception:
+            LOG.debug("legacy stage_cache 查询失败（回退执行）", exc_info=False)
+        for ev in events:
+            ops.append({"op": "event", **ev})
+        if hit is not None:
+            try:
+                value = from_payload(hit.result)
+                ops.append({
+                    "op": "hit",
+                    "stage": stage,
+                    "key": key,
+                    "entry": hit,
+                    "article_id": article_id,
+                    "duration_ms": int((time.monotonic() - started) * 1000),
+                })
+                return value, True
+            except Exception:
+                LOG.debug("legacy stage_cache 结果重建失败（回退执行）", exc_info=False)
+        state: _LegacyInflight | None = None
+        owner = False
+        with self._inflight_lock:
+            existing = self._inflight.get(key.cache_key)
+            if existing is not None:
+                existing.waiters += 1
+                state = existing
+            else:
+                state = _LegacyInflight()
+                self._inflight[key.cache_key] = state
+                owner = True
+        if not owner and state is not None:
+            state.event.wait(
+                timeout=max(1.0, float(getattr(self.settings, "llm_timeout", 60) or 60) * 4.0)
+            )
+            if state.error is None and state.has_result:
+                return state.result, False
+            return call(), False
+        assert state is not None
+        try:
+            value = call()
+            state.result = value
+            state.has_result = True
+            try:
+                packed = pack(value)
+            except Exception:
+                LOG.debug("legacy stage_cache payload 构造失败（跳过写入）", exc_info=False)
+                packed = None
+            if isinstance(packed, dict) and packed.get("result") is not None:
+                if allow_store:
+                    ops.append({
+                        "op": "store",
+                        "stage": stage,
+                        "key": key,
+                        "article_id": article_id,
+                        "avoided_tokens_est": stage_cache.estimate_avoided_tokens(
+                            stage, self.settings, title=title, body=body
+                        ),
+                        **packed,
+                    })
+                else:
+                    # Never cache a downstream result computed from a degraded /
+                    # non-primary upstream stage in the same run.
+                    ops.append({
+                        "op": "event",
+                        "event": "skip",
+                        "reason": "upstream_degraded",
+                        "stage": stage,
+                        "cache_key": key.cache_key,
+                    })
+            return value, False
+        except BaseException as exc:
+            state.error = exc
+            raise
+        finally:
+            state.event.set()
+            with self._inflight_lock:
+                self._inflight.pop(key.cache_key, None)
+
+
 def _traced_stage(
     stage: str,
     prompt_version: str,
@@ -54,13 +312,19 @@ def _traced_stage(
     call: Any,
     engine_of: Any,
     fallback_reason_of: Any | None = None,
+    cache_hit_of: Any | None = None,
 ) -> Any:
     """在 stage 上下文内执行一次逻辑阶段，并记录统一的逻辑阶段事件。"""
     with telemetry.stage_scope(stage, prompt_version=prompt_version, settings=settings) as state:
         result = call()
         engine = str(engine_of(result) or "") if callable(engine_of) else ""
         reason = fallback_reason_of(result) if callable(fallback_reason_of) else None
-        state.finish(engine, fallback_reason=reason)
+        if callable(cache_hit_of) and cache_hit_of():
+            state.finish("cache")
+        elif state.blocked_status:
+            state.finish(engine, fallback_reason=(state.blocked_reason or state.blocked_status))
+        else:
+            state.finish(engine, fallback_reason=reason)
         return result
 
 
@@ -83,6 +347,7 @@ class _AnalysisResult:
     hits: list = field(default_factory=list)
     results: list = field(default_factory=list)
     shadow_rows: list[dict[str, Any]] = field(default_factory=list)
+    cache_ops: list[dict[str, Any]] = field(default_factory=list)
     engine_metadata: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
 
@@ -158,6 +423,7 @@ def _analyze_one(
     runtime: Any | None = None,
     prototype_index: Any | None = None,
     rubric: dict[str, Any] | None = None,
+    cache: _LegacyStageCache | None = None,
 ) -> _AnalysisResult:
     """Run all LLM calls for one article. Must not touch SQLite: workers are stateless.
 
@@ -165,6 +431,71 @@ def _analyze_one(
     'other' 这类没有下游标签的大类直接跳过第二级，省一次模型调用。
     """
     result = _AnalysisResult(article=art)
+    cache_ops = result.cache_ops
+    cache_ctx = cache if (cache is not None and cache.enabled) else None
+    cache_inputs: dict[str, Any] | None = None
+    if cache_ctx is not None:
+        try:
+            cache_inputs = cache_ctx.article_inputs(art)
+        except Exception:
+            LOG.debug("legacy stage_cache 输入指纹计算失败（禁用本次缓存）", exc_info=False)
+            cache_inputs = None
+
+    def _stage_key(
+        stage: str,
+        article_id: str,
+        source: str,
+        upstream_digest: dict[str, Any] | None = None,
+    ) -> stage_cache.StageCacheKey | None:
+        if cache_ctx is None or cache_inputs is None:
+            return None
+        try:
+            return cache_ctx.make_key(
+                stage,
+                cache_inputs,
+                article_id=article_id,
+                source=source,
+                upstream_digest=upstream_digest,
+            )
+        except Exception:
+            LOG.debug("legacy stage_cache key 构造失败: stage=%s", stage, exc_info=False)
+            return None
+
+    def _cached(
+        stage: str,
+        article_id: str,
+        source: str,
+        call: Any,
+        from_payload: Any,
+        pack: Any,
+        upstream_digest: dict[str, Any] | None = None,
+        allow_store: bool = True,
+    ) -> tuple[Any, bool]:
+        if cache_ctx is None or cache_inputs is None:
+            return call(), False
+        key = _stage_key(stage, article_id, source, upstream_digest=upstream_digest)
+        if key is None:
+            return call(), False
+        return cache_ctx.run(
+            stage=stage,
+            key=key,
+            article_id=article_id,
+            title=str(getattr(art, "title", "") or ""),
+            body=str(getattr(art, "body", "") or ""),
+            call=call,
+            from_payload=from_payload,
+            pack=pack,
+            ops=cache_ops,
+            allow_store=allow_store,
+        )
+
+    stage_primary_ok: dict[str, bool] = {
+        "classify": True,
+        "relevance": True,
+        "tags": True,
+        "extract": True,
+        "value": True,
+    }
     try:
         scope = list(tags)
         score_category = ""
@@ -194,37 +525,146 @@ def _analyze_one(
             classify_prompt = INDUSTRY_PROMPT_VERSION
         else:
             classify_prompt = ""
+        classify_cache_hit = {"hit": False}
+
+        def _classify_from_payload(payload: dict[str, Any]) -> Any:
+            c_eng = str(payload.get("category_engine") or "llm")
+            i_eng = str(payload.get("industry_engine") or "llm")
+            c_hit = CategoryHit(
+                str(payload.get("category") or ""),
+                float(payload.get("category_confidence") or 0.0),
+                "",
+                c_eng,
+            )
+            i_hit = IndustryHit(
+                str(payload.get("industry") or ""),
+                float(payload.get("industry_confidence") or 0.0),
+                "",
+                i_eng,
+            )
+            if categories and industries:
+                return ClassificationHit(c_hit, i_hit)
+            if categories:
+                return c_hit
+            return i_hit
+
+        def _classify_pack(value: Any) -> dict[str, Any] | None:
+            cat = None
+            ind = None
+            if categories and industries:
+                cat = getattr(value, "category", None)
+                ind = getattr(value, "industry", None)
+            elif categories:
+                cat = value
+            elif industries:
+                ind = value
+            else:
+                return None
+
+            def _dim(item: Any, id_attr: str) -> tuple[str, float | None, str]:
+                if item is None:
+                    return "", None, ""
+                ident = str(getattr(item, id_attr, "") or "")
+                conf = getattr(item, "confidence", None)
+                return (
+                    ident,
+                    float(conf) if ident and isinstance(conf, (int, float)) else None,
+                    str(getattr(item, "engine", "") or ""),
+                )
+
+            c_id, c_conf, c_eng = _dim(cat, "category_id")
+            i_id, i_conf, i_eng = _dim(ind, "industry_id")
+            engines = [e for e in (c_eng, i_eng) if e]
+            is_llm = bool(engines) and all(e == "llm" for e in engines)
+            engine = "llm" if is_llm else (engines[0] if engines else "none")
+            fallback = "" if is_llm else (
+                "rules_mode" if classify_route.primary == "rules" else "llm_error"
+            )
+            confs = [c for c in (c_conf, i_conf) if c is not None]
+            conf = max(confs) if confs else None
+            model = str(getattr(settings, "llm_model", "") or "") if is_llm else ""
+            return {
+                "result": {
+                    "category": c_id,
+                    "category_confidence": c_conf,
+                    "category_engine": c_eng,
+                    "industry": i_id,
+                    "industry_confidence": i_conf,
+                    "industry_engine": i_eng,
+                },
+                "engine": engine,
+                "model": model,
+                "prompt_version": classify_prompt,
+                "degraded": not is_llm,
+                "fallback_reason": fallback,
+                "confidence": conf,
+                "meta": {
+                    "wp6": {
+                        "engine": engine,
+                        "model": model,
+                        "prompt_version": classify_prompt,
+                        "fallback_reason": fallback,
+                    },
+                    "confidence": conf,
+                    "rule_version": "",
+                },
+            }
+
+        def _run_classify() -> Any:
+            if not (categories or industries):
+                return None
+            engine_mode = "rules" if classify_route.primary == "rules" else None
+
+            def _call() -> Any:
+                if categories and industries:
+                    # 双维度都启用时合并为一次 LLM 调用；两个维度在内部独立校验、互不污染。
+                    return classify_article_and_industry(
+                        settings, llm, categories, industries, art.title, art.body,
+                        engine_mode=engine_mode,
+                    )
+                if categories:
+                    return classify_article(
+                        settings, llm, categories, art.title, art.body, engine_mode=engine_mode
+                    )
+                return classify_industry(
+                    settings, llm, industries, art.title, art.body, engine_mode=engine_mode
+                )
+
+            value, cached = _cached(
+                "classify", article_id, source, _call, _classify_from_payload, _classify_pack
+            )
+            classify_cache_hit["hit"] = cached
+            return value
+
         with telemetry.stage_scope(
             "classify", prompt_version=classify_prompt, settings=settings
         ) as classify_state:
-            engine_mode = "rules" if classify_route.primary == "rules" else None
-            if categories and industries:
-                # 双维度都启用时合并为一次 LLM 调用；两个维度在内部独立校验、互不污染。
-                classification = classify_article_and_industry(
-                    settings, llm, categories, industries, art.title, art.body,
-                    engine_mode=engine_mode,
-                )
-                hit = classification.category
-                industry_hit = classification.industry
-            elif categories:
-                hit = classify_article(
-                    settings, llm, categories, art.title, art.body, engine_mode=engine_mode
-                )
-            elif industries:
-                industry_hit = classify_industry(
-                    settings, llm, industries, art.title, art.body, engine_mode=engine_mode
-                )
+            classification = _run_classify()
+            if classification is not None:
+                if categories and industries:
+                    hit = classification.category
+                    industry_hit = classification.industry
+                elif categories:
+                    hit = classification
+                elif industries:
+                    industry_hit = classification
             engines = [
                 str(getattr(item, "engine", "") or "")
                 for item in (hit, industry_hit)
                 if item is not None
             ]
-            if "llm" in engines:
+            if classify_cache_hit["hit"]:
+                classify_state.finish("cache")
+            elif "llm" in engines:
                 classify_state.finish("llm")
             elif "rules" in engines:
                 classify_state.finish("rules")
             else:
                 classify_state.finish("none")
+        if categories or industries:
+            stage_primary_ok["classify"] = bool(engines) and all(e == "llm" for e in engines)
+        else:
+            stage_primary_ok["classify"] = True
         _record_classify_metadata(
             result,
             hit=hit,
@@ -291,24 +731,86 @@ def _analyze_one(
         # 独立的一次语义相关性评分：与分类、打标分开调用，避免把两个目标揉进
         # 同一个提示词后互相稀释。放在分类之后，是为了让规则降级也能用上分类
         # 先验；同时保证 other/空白名单等提前返回的路径仍带上分数。
+        relevance_upstream = {
+            "category": result.category,
+            "category_confidence": score_confidence,
+            "category_engine": result.category_engine,
+            "industry": result.industry,
+            "industry_engine": result.industry_engine,
+        }
+        relevance_cache_hit = {"hit": False}
+
+        def _relevance_from_payload(payload: dict[str, Any]) -> Any:
+            return RelevanceHit(
+                float(payload.get("relevance_score") or 0.0),
+                str(payload.get("relevance_engine") or "llm"),
+                str(payload.get("relevance_reason") or ""),
+            )
+
+        def _relevance_pack(hit_obj: Any) -> dict[str, Any]:
+            engine = str(getattr(hit_obj, "engine", "") or "")
+            is_llm = engine == "llm"
+            fallback = "" if is_llm else (
+                "rules_mode" if relevance_route.primary == "rules" else "llm_error"
+            )
+            model = str(getattr(settings, "llm_model", "") or "") if is_llm else ""
+            return {
+                "result": {
+                    "relevance_score": float(hit_obj.score),
+                    "relevance_engine": engine,
+                    "relevance_reason": str(hit_obj.reason),
+                },
+                "engine": engine,
+                "model": model,
+                "prompt_version": RELEVANCE_PROMPT_VERSION,
+                "degraded": not is_llm,
+                "fallback_reason": fallback,
+                "confidence": float(hit_obj.score),
+                "meta": {
+                    "wp6": {
+                        "engine": engine,
+                        "model": model,
+                        "prompt_version": RELEVANCE_PROMPT_VERSION,
+                        "fallback_reason": fallback,
+                    },
+                    "confidence": float(hit_obj.score),
+                    "rule_version": "",
+                },
+            }
+
+        def _run_relevance() -> Any:
+            def _call() -> Any:
+                return score_relevance(
+                    settings,
+                    llm,
+                    title=art.title,
+                    body=art.body or "",
+                    category=score_category,
+                    category_confidence=score_confidence,
+                    engine_mode="rules" if relevance_route.primary == "rules" else None,
+                )
+
+            value, cached = _cached(
+                "relevance", article_id, source, _call,
+                _relevance_from_payload, _relevance_pack,
+                upstream_digest=relevance_upstream,
+                allow_store=bool(stage_primary_ok["classify"]),
+            )
+            relevance_cache_hit["hit"] = cached
+            return value
+
         relevance_hit = _traced_stage(
             "relevance",
             RELEVANCE_PROMPT_VERSION,
             settings,
-            lambda: score_relevance(
-                settings,
-                llm,
-                title=art.title,
-                body=art.body or "",
-                category=score_category,
-                category_confidence=score_confidence,
-                engine_mode="rules" if relevance_route.primary == "rules" else None,
-            ),
+            _run_relevance,
             lambda hit_: hit_.engine,
+            cache_hit_of=lambda: relevance_cache_hit["hit"],
         )
         result.relevance_score = relevance_hit.score
         result.relevance_engine = relevance_hit.engine
         result.relevance_reason = relevance_hit.reason
+        stage_primary_ok["relevance"] = str(relevance_hit.engine) == "llm"
         relevance_fallback = _fallback_reason(settings, llm, relevance_route, relevance_hit.engine)
         result.engine_metadata["relevance"] = stage_routing.build_stage_metadata(
             stage="relevance",
@@ -351,34 +853,120 @@ def _analyze_one(
         def _score_value(extraction_fields: dict[str, Any]) -> None:
             """v2 价值分；任何失败都不能中断文章分析（旧 relevance 仍保留）。"""
             try:
+                value_cache_hit = {"hit": False}
+
+                def _value_pack(payload_v: Any) -> dict[str, Any] | None:
+                    if not isinstance(payload_v, dict):
+                        return None
+                    engine_v = str(payload_v.get("engine") or "")
+                    is_llm = engine_v == "llm"
+                    if engine_v == "deterministic":
+                        fallback_v = "other_cap_short_circuit"
+                    elif is_llm:
+                        fallback_v = ""
+                    elif engine_v == "rules":
+                        fallback_v = (
+                            "rules_mode" if value_route.primary == "rules" else "llm_error"
+                        )
+                    else:
+                        fallback_v = "llm_error"
+                    model_v = str(
+                        payload_v.get("model") or (getattr(settings, "llm_model", "") if is_llm else "")
+                        or ""
+                    )
+                    prompt_v = str(payload_v.get("prompt_version") or valuation.PROMPT_VERSION)
+                    return {
+                        "result": payload_v,
+                        "engine": engine_v,
+                        "model": model_v,
+                        "prompt_version": prompt_v,
+                        "degraded": not is_llm,
+                        "fallback_reason": fallback_v,
+                        "confidence": payload_v.get("value_score"),
+                        "meta": {
+                            "wp6": {
+                                "engine": engine_v,
+                                "model": model_v,
+                                "prompt_version": prompt_v,
+                                "fallback_reason": fallback_v,
+                            },
+                            "confidence": payload_v.get("value_score"),
+                            "rule_version": (
+                                stage_routing.rule_version_for("value")
+                                if engine_v in ("rules", "deterministic")
+                                else ""
+                            ),
+                        },
+                    }
+
+                def _run_value() -> Any:
+                    def _call() -> Any:
+                        return valuation.score_article_value(
+                            settings,
+                            llm,
+                            title=art.title,
+                            body=art.body or "",
+                            category=score_category,
+                            category_confidence=score_confidence,
+                            extractions=extraction_fields,
+                            source=str(getattr(art, "source", "") or ""),
+                            published_at=getattr(art, "published_at", None),
+                            runtime=runtime,
+                            prototype_index=prototype_index,
+                            rubric=rubric,
+                            engine_mode="rules" if value_route.primary == "rules" else None,
+                        )
+
+                    value_upstream = {
+                        "category": score_category,
+                        "category_confidence": score_confidence,
+                        "category_engine": result.category_engine,
+                        "flat_fields": extraction_fields,
+                        "extract_engine": (
+                            str(getattr(result.results[0], "engine", ""))
+                            if result.results
+                            else "none"
+                        ),
+                        "tag_engine": result.tag_engine or "",
+                        "tags": [
+                            {
+                                "tag": h.tag_id,
+                                "confidence": h.confidence,
+                                "engine": h.engine,
+                            }
+                            for h in (result.hits or [])
+                        ],
+                    }
+                    value_v, cached_v = _cached(
+                        "value", article_id, source, _call,
+                        lambda cached_payload: cached_payload,
+                        _value_pack,
+                        upstream_digest=value_upstream,
+                        allow_store=bool(
+                            stage_primary_ok["classify"]
+                            and stage_primary_ok["tags"]
+                            and stage_primary_ok["extract"]
+                        ),
+                    )
+                    value_cache_hit["hit"] = cached_v
+                    return value_v
+
                 result.value_result = _traced_stage(
                     "value",
                     valuation.PROMPT_VERSION,
                     settings,
-                    lambda: valuation.score_article_value(
-                        settings,
-                        llm,
-                        title=art.title,
-                        body=art.body or "",
-                        category=score_category,
-                        category_confidence=score_confidence,
-                        extractions=extraction_fields,
-                        source=str(getattr(art, "source", "") or ""),
-                        published_at=getattr(art, "published_at", None),
-                        runtime=runtime,
-                        prototype_index=prototype_index,
-                        rubric=rubric,
-                        engine_mode="rules" if value_route.primary == "rules" else None,
-                    ),
+                    _run_value,
                     lambda payload: (payload or {}).get("engine", ""),
                     fallback_reason_of=lambda payload: (
                         "other_cap_short_circuit"
                         if (payload or {}).get("engine") == "deterministic"
                         else None
                     ),
+                    cache_hit_of=lambda: value_cache_hit["hit"],
                 )
                 payload = result.value_result or {}
                 value_engine = str(payload.get("engine") or "")
+                stage_primary_ok["value"] = value_engine == "llm"
                 if value_engine == "deterministic":
                     value_fallback = "other_cap_short_circuit"
                 elif value_engine == "rules":
@@ -466,6 +1054,7 @@ def _analyze_one(
                     fallback_reason_of=lambda _hits: "other_rule_fallback",
                 )
                 result.tag_engine = "rules" if result.hits else ""
+                stage_primary_ok["tags"] = False
                 result.engine_metadata["tags"] = stage_routing.build_stage_metadata(
                     stage="tags",
                     engine="rules",
@@ -500,6 +1089,7 @@ def _analyze_one(
                 # 类内白名单为空：明确记为未打标，而不是遗留上一次的引擎值
                 LOG.warning("大类 %r 的标签白名单为空，跳过二级打标", hit.category_id)
                 result.tag_engine = ""
+                stage_primary_ok["tags"] = False
                 result.engine_metadata["tags"] = stage_routing.build_stage_metadata(
                     stage="tags",
                     engine="none",
@@ -512,22 +1102,105 @@ def _analyze_one(
                 )
                 _score_value({})
                 return result
+        tags_upstream = {
+            "category": result.category,
+            "category_confidence": result.category_confidence,
+            "category_engine": result.category_engine,
+            "scope": sorted(str(getattr(t, "id", "")) for t in scope),
+        }
+        tags_cache_hit = {"hit": False}
+
+        def _tags_from_payload(payload: dict[str, Any]) -> tuple[list[Any], str]:
+            hits_value = payload.get("hits")
+            raw_hits: list[Any] = hits_value if isinstance(hits_value, list) else []
+            out_hits = [
+                TagHit(
+                    tag_id=str(item.get("tag") or ""),
+                    confidence=float(item.get("confidence") or 0.0),
+                    evidence=str(item.get("evidence") or ""),
+                    engine=str(item.get("engine") or "llm"),
+                )
+                for item in raw_hits
+                if isinstance(item, dict) and item.get("tag")
+            ]
+            return out_hits, str(payload.get("tag_engine") or "")
+
+        def _tags_pack(value: Any) -> dict[str, Any] | None:
+            if not isinstance(value, tuple) or len(value) != 2:
+                return None
+            pack_hits, engine = value
+            is_llm = str(engine or "") == "llm" and all(
+                str(getattr(h, "engine", "") or "") == "llm" for h in pack_hits
+            )
+            engine_s = "llm" if is_llm else str(engine or "none")
+            fallback = "" if is_llm else (
+                "rules_mode" if tags_route.primary == "rules" else "llm_error"
+            )
+            model = str(getattr(settings, "llm_model", "") or "") if is_llm else ""
+            conf = max((float(getattr(h, "confidence", 0.0) or 0.0) for h in pack_hits), default=0.0)
+            return {
+                "result": {
+                    "hits": [
+                        {
+                            "tag": str(getattr(h, "tag_id", "") or ""),
+                            "confidence": float(getattr(h, "confidence", 0.0) or 0.0),
+                            "evidence": str(getattr(h, "evidence", "") or ""),
+                            "engine": str(getattr(h, "engine", "") or ""),
+                        }
+                        for h in pack_hits
+                    ],
+                    "tag_engine": str(engine or ""),
+                },
+                "engine": engine_s,
+                "model": model,
+                "prompt_version": TAGGING_PROMPT_VERSION,
+                "degraded": not is_llm,
+                "fallback_reason": fallback,
+                "confidence": conf,
+                "meta": {
+                    "wp6": {
+                        "engine": engine_s,
+                        "model": model,
+                        "prompt_version": TAGGING_PROMPT_VERSION,
+                        "fallback_reason": fallback,
+                    },
+                    "confidence": conf,
+                    "rule_version": "",
+                },
+            }
+
+        def _run_tags() -> Any:
+            def _call() -> Any:
+                return tag_article(
+                    settings,
+                    llm,
+                    scope,
+                    art.title,
+                    art.body,
+                    engine_mode="rules" if tags_route.primary == "rules" else None,
+                )
+
+            value, cached = _cached(
+                "tags", article_id, source, _call, _tags_from_payload, _tags_pack,
+                upstream_digest=tags_upstream,
+                allow_store=bool(stage_primary_ok["classify"]),
+            )
+            tags_cache_hit["hit"] = cached
+            return value
+
         hits, tag_engine = _traced_stage(
             "tags",
             TAGGING_PROMPT_VERSION,
             settings,
-            lambda: tag_article(
-                settings,
-                llm,
-                scope,
-                art.title,
-                art.body,
-                engine_mode="rules" if tags_route.primary == "rules" else None,
-            ),
+            _run_tags,
             lambda pair: pair[1],
+            cache_hit_of=lambda: tags_cache_hit["hit"],
         )
         result.hits = hits
         result.tag_engine = tag_engine
+        stage_primary_ok["tags"] = str(tag_engine or "") == "llm" and all(
+            str(getattr(h, "engine", "") or "") == "llm" for h in hits
+        )
         tag_fallback = _fallback_reason(settings, llm, tags_route, tag_engine)
         result.engine_metadata["tags"] = stage_routing.build_stage_metadata(
             stage="tags",
@@ -594,25 +1267,186 @@ def _analyze_one(
                     )
             except Exception:
                 extract_settings = settings
+        extract_upstream = {
+            "category": result.category,
+            "category_confidence": result.category_confidence,
+            "category_engine": result.category_engine,
+            "tag_engine": result.tag_engine or "",
+            "hits": [
+                {
+                    "tag": h.tag_id,
+                    "confidence": h.confidence,
+                    "engine": h.engine,
+                }
+                for h in (hits or [])
+            ],
+            "extract_body_chars": extract_limit,
+            "input_budget_mode": str(getattr(settings, "input_budget_mode", "legacy") or "legacy"),
+        }
+        extract_cache_hit = {"hit": False}
+
+        def _extract_from_payload(payload: dict[str, Any]) -> list[Any]:
+            out: list[Any] = []
+            results_value = payload.get("results")
+            raw_results: list[Any] = results_value if isinstance(results_value, list) else []
+            for item in raw_results:
+                if not isinstance(item, dict):
+                    continue
+                fields: list[Any] = []
+                for fld in item.get("fields") or []:
+                    if not isinstance(fld, dict) or not fld.get("name"):
+                        continue
+                    span = fld.get("evidence_span")
+                    span_tuple = None
+                    if isinstance(span, (list, tuple)) and len(span) == 2:
+                        try:
+                            span_tuple = (int(span[0]), int(span[1]))
+                        except (TypeError, ValueError):
+                            span_tuple = None
+                    raw_warnings = fld.get("warnings")
+                    fields.append(
+                        FieldValue(
+                            name=str(fld.get("name")),
+                            value=fld.get("value"),
+                            raw_text=str(fld.get("raw_text") or ""),
+                            confidence=float(fld.get("confidence") or 0.0),
+                            verified=bool(fld.get("verified")),
+                            normalized_value=fld.get("normalized_value"),
+                            evidence_span=span_tuple,
+                            engine=str(fld.get("engine") or ""),
+                            version=str(fld.get("version") or ""),
+                            warnings=(
+                                tuple(str(w) for w in raw_warnings)
+                                if isinstance(raw_warnings, list)
+                                else ()
+                            ),
+                        )
+                    )
+                item_warnings = item.get("warnings")
+                out.append(
+                    ExtractionResult(
+                        schema_id=str(item.get("schema_id") or ""),
+                        fields=fields,
+                        engine=str(item.get("engine") or "llm"),
+                        engine_version=str(item.get("engine_version") or ""),
+                        warnings=(
+                            tuple(str(w) for w in item_warnings)
+                            if isinstance(item_warnings, list)
+                            else ()
+                        ),
+                    )
+                )
+            return out
+
+        def _extract_pack(value: Any) -> dict[str, Any] | None:
+            if not isinstance(value, list) or not value:
+                return None
+            results_payload: list[dict[str, Any]] = []
+            for item_obj in value:
+                fields_payload: list[dict[str, Any]] = []
+                for fld_obj in getattr(item_obj, "fields", []) or []:
+                    fld_payload: dict[str, Any] = {
+                        "name": str(fld_obj.name),
+                        "value": fld_obj.value,
+                        "raw_text": str(fld_obj.raw_text or ""),
+                        "confidence": float(fld_obj.confidence),
+                        "verified": bool(fld_obj.verified),
+                    }
+                    normalized = getattr(fld_obj, "normalized_value", None)
+                    if normalized is not None:
+                        fld_payload["normalized_value"] = normalized
+                    span = getattr(fld_obj, "evidence_span", None)
+                    if isinstance(span, (tuple, list)) and len(span) == 2:
+                        try:
+                            fld_payload["evidence_span"] = [int(span[0]), int(span[1])]
+                        except (TypeError, ValueError):
+                            pass
+                    if getattr(fld_obj, "engine", ""):
+                        fld_payload["engine"] = str(fld_obj.engine)
+                    if getattr(fld_obj, "version", ""):
+                        fld_payload["version"] = str(fld_obj.version)
+                    fld_warnings = getattr(fld_obj, "warnings", ()) or ()
+                    if fld_warnings:
+                        fld_payload["warnings"] = [str(w) for w in fld_warnings]
+                    fields_payload.append(fld_payload)
+                item_payload: dict[str, Any] = {
+                    "schema_id": str(item_obj.schema_id),
+                    "engine": str(item_obj.engine),
+                    "fields": fields_payload,
+                }
+                if getattr(item_obj, "engine_version", ""):
+                    item_payload["engine_version"] = str(item_obj.engine_version)
+                item_warnings = getattr(item_obj, "warnings", ()) or ()
+                if item_warnings:
+                    item_payload["warnings"] = [str(w) for w in item_warnings]
+                results_payload.append(item_payload)
+            engines = [str(getattr(r, "engine", "") or "") for r in value]
+            extract_engine = engines[0] if engines else "none"
+            is_llm = bool(engines) and all(e == "llm" for e in engines)
+            engine = "llm" if is_llm else (engines[0] if engines else "none")
+            fallback = "" if is_llm else "llm_error"
+            model = str(getattr(settings, "llm_model", "") or "") if is_llm else ""
+            return {
+                "result": {
+                    "results": results_payload,
+                    "extract_engine": extract_engine,
+                },
+                "engine": engine,
+                "model": model,
+                "prompt_version": EXTRACTION_PROMPT_VERSION,
+                "degraded": not is_llm,
+                "fallback_reason": fallback,
+                "confidence": None,
+                "meta": {
+                    "wp6": {
+                        "engine": engine,
+                        "model": model,
+                        "prompt_version": EXTRACTION_PROMPT_VERSION,
+                        "fallback_reason": fallback,
+                    },
+                    "confidence": None,
+                    "rule_version": "",
+                },
+            }
+
+        def _run_extract() -> Any:
+            def _call() -> Any:
+                return extract_article(
+                    extract_settings,
+                    llm,
+                    schemas,
+                    hits,
+                    art.title,
+                    extract_body,
+                    published_at_utc=art.published_at_utc,
+                    published_at=art.published_at,
+                    category=result.category,
+                )
+
+            value, cached = _cached(
+                "extract", article_id, source, _call,
+                _extract_from_payload, _extract_pack,
+                upstream_digest=extract_upstream,
+                allow_store=bool(
+                    stage_primary_ok["classify"] and stage_primary_ok["tags"]
+                ),
+            )
+            extract_cache_hit["hit"] = cached
+            return value
+
         results = _traced_stage(
             "extract",
             EXTRACTION_PROMPT_VERSION,
             settings,
-            lambda: extract_article(
-                extract_settings,
-                llm,
-                schemas,
-                hits,
-                art.title,
-                extract_body,
-                published_at_utc=art.published_at_utc,
-                published_at=art.published_at,
-                category=result.category,
-            ),
+            _run_extract,
             lambda extracted: (extracted[0].engine if extracted else "none"),
             fallback_reason_of=lambda extracted: (None if extracted else "no_schema"),
+            cache_hit_of=lambda: extract_cache_hit["hit"],
         )
         result.results = results
+        stage_primary_ok["extract"] = bool(results) and all(
+            str(getattr(r, "engine", "") or "") == "llm" for r in results
+        )
         flat_fields: dict[str, Any] = {}
         for r in results:
             for f in r.fields:
@@ -626,6 +1460,62 @@ def _analyze_one(
             exc, settings, keep_message=isinstance(exc, LLMError)
         )
     return result
+
+
+def _apply_legacy_cache_ops(conn, result: _AnalysisResult, settings: Settings) -> None:
+    """Main-thread writer applies deferred stage-cache stores/hits/events."""
+    ops = getattr(result, "cache_ops", None) or []
+    if not ops:
+        return
+    for op in ops:
+        try:
+            kind = str(op.get("op") or "")
+            if kind == "store":
+                key = op.get("key")
+                if key is None:
+                    continue
+                stage_cache.store_stage_cache(
+                    conn,
+                    key=key,
+                    result=op.get("result"),
+                    engine=str(op.get("engine") or ""),
+                    model=str(op.get("model") or ""),
+                    degraded=bool(op.get("degraded")),
+                    fallback_reason=str(op.get("fallback_reason") or ""),
+                    meta=op.get("meta") if isinstance(op.get("meta"), dict) else {},
+                    avoided_tokens_est=int(op.get("avoided_tokens_est") or 0),
+                    article_id=str(op.get("article_id") or ""),
+                    settings=settings,
+                    commit=False,
+                    enforce_capacity=False,
+                )
+            elif kind == "hit":
+                entry = op.get("entry")
+                if entry is None:
+                    continue
+                stage_cache.mark_cache_hit(
+                    conn,
+                    key=op.get("key"),
+                    entry=entry,
+                    article_id=str(op.get("article_id") or ""),
+                    settings=settings,
+                    commit=False,
+                    duration_ms=int(op.get("duration_ms") or 0),
+                )
+            elif kind == "event":
+                stage_cache.record_cache_event(
+                    conn,
+                    event=str(op.get("event") or "miss"),
+                    reason=str(op.get("reason") or ""),
+                    stage=str(op.get("stage") or ""),
+                    cache_key=str(op.get("cache_key") or ""),
+                    duration_ms=int(op.get("duration_ms") or 0),
+                    size_bytes=int(op.get("size_bytes") or 0),
+                    settings=settings,
+                    commit=False,
+                )
+        except Exception:
+            LOG.debug("legacy stage_cache 延迟写入失败（忽略）", exc_info=False)
 
 
 def _persist_result(conn, result: _AnalysisResult) -> None:
@@ -774,6 +1664,15 @@ def analyze_batch(
     # 幂等建表：API 走 lifespan 已建过，但 CLI/库调用不应依赖调用方先初始化
     db.init_db(settings.db_path)
     conn = db.connect(settings.db_path)
+    cache_ctx: _LegacyStageCache | None = None
+    if bool(getattr(settings, "stage_cache_enabled", True)) and int(
+        getattr(settings, "stage_cache_ttl_seconds", 0) or 0
+    ) > 0:
+        try:
+            cache_ctx = _LegacyStageCache(settings, analysis_contract.configured_namespace())
+        except Exception:
+            LOG.debug("legacy stage_cache 初始化失败（禁用本次缓存）", exc_info=False)
+            cache_ctx = None
     trace_id = telemetry.new_trace_id()
     telemetry_job_id = telemetry.current_ids().get("job_id", "")
     run_id: int | None = None
@@ -884,6 +1783,8 @@ def analyze_batch(
             else:
                 try:
                     _persist_result(conn, result)
+                    if cache_ctx is not None:
+                        _apply_legacy_cache_ops(conn, result, settings)
                     analyzed += 1
                     uncommitted += 1
                 except Exception as exc:  # savepoint rolls back this article only
@@ -914,6 +1815,7 @@ def analyze_batch(
                     return _analyze_one(
                         settings, llm, tags, schemas, art, categories, industries,
                         runtime=active_runtime, prototype_index=None, rubric=value_rubric,
+                        cache=cache_ctx,
                     )
                 return _analyze_one(settings, llm, tags, schemas, art, categories, industries)
 
@@ -1002,6 +1904,11 @@ def analyze_batch(
             raise pause_error
         conn.commit()
         analyzed_committed = analyzed
+        if cache_ctx is not None:
+            try:
+                stage_cache.enforce_cache_capacity(conn, settings=settings, commit=True)
+            except Exception:
+                LOG.debug("legacy stage_cache 容量清理失败（忽略）", exc_info=False)
 
         detail = "; ".join(error_notes[:10])
         db.record_run_finish(
@@ -1077,6 +1984,8 @@ def analyze_batch(
     finally:
         client.close()
         llm.close()
+        if cache_ctx is not None:
+            cache_ctx.close()
         conn.close()
 
 

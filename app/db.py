@@ -384,6 +384,8 @@ CREATE TABLE IF NOT EXISTS llm_attempts (
     stage           TEXT NOT NULL,
     engine          TEXT NOT NULL DEFAULT 'llm',
     model_version   TEXT NOT NULL DEFAULT '',
+    provider        TEXT NOT NULL DEFAULT '',
+    operation       TEXT NOT NULL DEFAULT '',
     prompt_version  TEXT NOT NULL DEFAULT '',
     attempt         INTEGER NOT NULL DEFAULT 1,
     duration_ms     INTEGER NOT NULL DEFAULT 0,
@@ -978,6 +980,8 @@ _TABLE_ADDED_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     ),
     "llm_attempts": (
         ("reservation_id", "TEXT NOT NULL DEFAULT ''"),
+        ("provider", "TEXT NOT NULL DEFAULT ''"),
+        ("operation", "TEXT NOT NULL DEFAULT ''"),
     ),
     "stage_cache": (
         ("avoided_tokens_est", "INTEGER NOT NULL DEFAULT 0"),
@@ -1882,13 +1886,18 @@ def _enrich_jobs(
         paused = is_paused_job(job_status, job_error, job_category)
         derived_from = "job_row"
         projection_paused = False
-        if info and int(info.get("total") or 0) > 0:
+        if job_status == "cancelled":
+            if info and int(info.get("total") or 0) > 0:
+                derived_from = "stage_queue"
+            projection_state = "cancelled"
+        elif info and int(info.get("total") or 0) > 0:
             # WP3 fix S1: durable stage facts take priority over a stale paused job row.
             derived_from = "stage_queue"
             prog = info.get("progress") or {}
             running = int(prog.get("running") or 0)
             pending = int(prog.get("queued") or 0) + int(prog.get("retryable") or 0)
             failed_stages = int(prog.get("failed") or 0)
+            cancelled_stages = int(prog.get("cancelled") or 0)
             done_stages = int(prog.get("succeeded") or 0) + int(prog.get("skipped") or 0)
             if running > 0:
                 projection_state = "running"
@@ -1900,6 +1909,8 @@ def _enrich_jobs(
                     projection_state = "queued"
             elif failed_stages > 0:
                 projection_state = "partial" if done_stages > 0 else "failed"
+            elif cancelled_stages > 0:
+                projection_state = "cancelled"
             elif int(info.get("degraded") or 0) > 0:
                 projection_state = "degraded"
             else:
@@ -3440,8 +3451,8 @@ def prune_old_data(
             counts["analysis_jobs"] = int(
                 conn.execute(
                     "SELECT COUNT(*) FROM analysis_jobs"
-                    " WHERE status IN ('succeeded','failed')"
-                    " AND COALESCE(finished_at, created_at) < ?",
+                    " WHERE status IN ('succeeded','failed','cancelled')"
+                    " AND substr(replace(COALESCE(finished_at, created_at), 'T', ' '), 1, 19) < ?",
                     (cutoff,),
                 ).fetchone()[0]
             )
@@ -3471,8 +3482,8 @@ def prune_old_data(
             counts["analysis_jobs"] = int(
                 conn.execute(
                     "DELETE FROM analysis_jobs"
-                    " WHERE status IN ('succeeded','failed')"
-                    " AND COALESCE(finished_at, created_at) < ?",
+                    " WHERE status IN ('succeeded','failed','cancelled')"
+                    " AND substr(replace(COALESCE(finished_at, created_at), 'T', ' '), 1, 19) < ?",
                     (cutoff,),
                 ).rowcount
             )

@@ -796,6 +796,8 @@ def test_new_semantic_matches_legacy_implementation(env, name, kwargs):
         for key in (
             "candidates_truncated", "keyword_truncated",
             "keyword_complement_candidates", "keyword_complement_truncated",
+            "rerank_applied", "rerank_fallback_reason", "rerank_candidates",
+            "rerank_timeout_seconds", "candidate_k", "rerank_k",
         ):
             sem_block.pop(key, None)
     for group in normalized.get("groups") or []:

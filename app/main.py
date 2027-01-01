@@ -47,7 +47,9 @@ from app.jobs import (  # noqa: F401 - ANALYZE_LOCK re-exported for callers/test
     ANALYZE_LOCK,
     JobManager,
     JobQueueFull,
+    format_job_time,
     job_recovery_view,
+    normalize_job_times,
 )
 from app.llm import LLMPauseError
 from app.lockfile import ProcessFileLock
@@ -296,6 +298,7 @@ def _llm_pause_http(exc: LLMPauseError) -> HTTPException:
 def _safe_job(job: dict | None, settings: Settings) -> dict | None:
     if not isinstance(job, dict):
         return job
+    job = normalize_job_times(job)
     recovery = job_recovery_view(job, settings)
     out = {**job, "recovery": recovery}
     if out.get("error"):
@@ -2370,6 +2373,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             rerank_doc_chars=s.rerank_doc_chars,
                             rerank_min_score=s.rerank_min_score,
                             rerank_enabled=s.rerank_enabled,
+                            candidate_k=s.search_candidate_k,
+                            rerank_k=s.search_rerank_k,
+                            rerank_timeout_seconds=s.rerank_timeout_seconds,
                             hybrid=use_hybrid,
                             keyword_top=s.hybrid_keyword_top,
                             query_cache_enabled=s.query_embed_cache_enabled,
@@ -3062,6 +3068,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         sanitized: list[dict] = []
         for item in rows:
             out = dict(item)
+            for key in (
+                "created_at", "queued_at", "started_at", "finished_at", "updated_at",
+                "lease_until", "next_attempt_at", "retry_after_at", "retry_at",
+            ):
+                if out.get(key) is not None:
+                    out[key] = format_job_time(out[key])
             out["article_id"] = telemetry.pseudonym(out.pop("article_id", ""))
             out["article_ref"] = out["article_id"]
             out.pop("article_id", None)
@@ -3106,6 +3118,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ) from exc
         return JSONResponse(
             status_code=202,
+            content={"data": _safe_job(job, app.state.settings)},
+        )
+
+    @app.post("/v1/jobs/{job_id}/cancel")
+    def cancel_job(job_id: str, request: Request):
+        _require_operator(request)
+        jobs: JobManager = app.state.jobs
+        try:
+            job = jobs.cancel(job_id)
+        except LookupError as exc:
+            raise wire.http_error(
+                404, "未找到分析任务", code="job_not_found", retryable=False
+            ) from exc
+        except ValueError as exc:
+            raise wire.http_error(
+                409, str(exc), code="job_not_cancellable", retryable=False
+            ) from exc
+        return JSONResponse(
+            status_code=200,
             content={"data": _safe_job(job, app.state.settings)},
         )
 

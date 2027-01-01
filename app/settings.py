@@ -12,6 +12,8 @@ import os
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from app import search_config
+
 
 def _env(name: str, default: str = "") -> str:
     return (os.environ.get(name) or default).strip()
@@ -116,6 +118,29 @@ def _env_choice_alias(
     logging.getLogger("news_insight.settings").warning(
         "%s/%s=%r 非法（可选 %s），回退默认 %r",
         primary, alias, raw, "/".join(allowed), default,
+    )
+    return default
+
+
+def _env_choice_plan(primary: str, alias: str, default: str, allowed: tuple[str, ...]) -> str:
+    """Plan-name alias (LLM_ROUTE_<stage>) wins only when explicitly set.
+
+    Compose always injects the legacy primary default, so an explicitly set
+    plan alias must take precedence; invalid explicit values fail safe to
+    default (never escalate rules/shadow/hybrid implicitly).
+    """
+    raw_alias = _env(alias).lower()
+    raw_primary = _env(primary).lower()
+    if raw_alias:
+        name, raw = alias, raw_alias
+    else:
+        name, raw = primary, raw_primary
+    if not raw:
+        return default
+    if raw in allowed:
+        return raw
+    logging.getLogger("news_insight.settings").warning(
+        "%s=%r 非法（可选 %s），回退默认 %r", name, raw, "/".join(allowed), default
     )
     return default
 
@@ -259,6 +284,18 @@ class Settings:
     # WP2: 全局 kill switch。关闭后 LLMClient.available=False，各阶段退回既有规则/降级路径；
     # 未配置 key、demo 模式同样不发起任何供应商请求，且不把降级结果伪装成 llm 成功。
     llm_kill_switch: bool = field(default_factory=lambda: _env_bool("LLM_KILL_SWITCH", False))
+    # WP3 T4b: 单阶段 kill switch，与全局并存；只阻止该阶段的新 LLM 调用。
+    llm_kill_switch_classify: bool = field(default_factory=lambda: _env_bool("LLM_KILL_SWITCH_CLASSIFY", False))
+    llm_kill_switch_relevance: bool = field(default_factory=lambda: _env_bool("LLM_KILL_SWITCH_RELEVANCE", False))
+    llm_kill_switch_tags: bool = field(default_factory=lambda: _env_bool("LLM_KILL_SWITCH_TAGS", False))
+    llm_kill_switch_extract: bool = field(default_factory=lambda: _env_bool("LLM_KILL_SWITCH_EXTRACT", False))
+    llm_kill_switch_value: bool = field(default_factory=lambda: _env_bool("LLM_KILL_SWITCH_VALUE", False))
+    # WP3 T4a: 429 Retry-After 的允许最大等待；超过则不提前重试（按失败结束）。
+    llm_retry_after_max_seconds: float = field(
+        default_factory=lambda: _env_float_valid("LLM_RETRY_AFTER_MAX_SECONDS", 30.0, 1.0, 86400.0)
+    )
+    # 成本账本 provider 标签；留空时由 base_url 的 host 派生（不记录完整 URL/密钥）。
+    llm_provider: str = field(default_factory=lambda: _env("LLM_PROVIDER"))
     # 价格表由版本化本地 JSON 或环境变量提供，不在业务函数里硬编码商业单价。
     llm_pricing_file: str = field(default_factory=lambda: _env("LLM_PRICING_FILE"))
     llm_price_currency: str = field(default_factory=lambda: _env("LLM_PRICE_CURRENCY", "USD").upper() or "USD")
@@ -315,8 +352,8 @@ class Settings:
     extract_body_chars: int = field(default_factory=lambda: _env_int("EXTRACT_BODY_CHARS", 6000))
     # --- WP5 字段路由器（默认 legacy 保持现状）---
     extraction_engine_mode: str = field(
-        default_factory=lambda: _env_choice(
-            "EXTRACTION_ENGINE_MODE", "legacy", ("legacy", "shadow", "hybrid")
+        default_factory=lambda: _env_choice_plan(
+            "EXTRACTION_ENGINE_MODE", "LLM_ROUTE_EXTRACT", "legacy", ("legacy", "shadow", "hybrid")
         )
     )
     extraction_rule_min_confidence: float = field(
@@ -344,23 +381,23 @@ class Settings:
     # 每阶段独立开关：legacy=保持现有行为（默认）；shadow=主路径不变并记录规则候选；
     # rules=显式启用现有确定性规则作为主引擎。非法值由 _env_choice 告警并回退 legacy。
     classify_engine_mode: str = field(
-        default_factory=lambda: _env_choice(
-            "CLASSIFY_ENGINE_MODE", "legacy", ("legacy", "shadow", "rules")
+        default_factory=lambda: _env_choice_plan(
+            "CLASSIFY_ENGINE_MODE", "LLM_ROUTE_CLASSIFY", "legacy", ("legacy", "shadow", "rules")
         )
     )
     relevance_engine_mode: str = field(
-        default_factory=lambda: _env_choice(
-            "RELEVANCE_ENGINE_MODE", "legacy", ("legacy", "shadow", "rules")
+        default_factory=lambda: _env_choice_plan(
+            "RELEVANCE_ENGINE_MODE", "LLM_ROUTE_RELEVANCE", "legacy", ("legacy", "shadow", "rules")
         )
     )
     tags_engine_mode: str = field(
-        default_factory=lambda: _env_choice(
-            "TAGS_ENGINE_MODE", "legacy", ("legacy", "shadow", "rules")
+        default_factory=lambda: _env_choice_plan(
+            "TAGS_ENGINE_MODE", "LLM_ROUTE_TAGS", "legacy", ("legacy", "shadow", "rules")
         )
     )
     value_engine_mode: str = field(
-        default_factory=lambda: _env_choice(
-            "VALUE_ENGINE_MODE", "legacy", ("legacy", "shadow", "rules")
+        default_factory=lambda: _env_choice_plan(
+            "VALUE_ENGINE_MODE", "LLM_ROUTE_VALUE", "legacy", ("legacy", "shadow", "rules")
         )
     )
     # 统一 canary 默认值（未配置时 percent=None 表示 100%，sources=() 表示全部来源）；
@@ -453,6 +490,29 @@ class Settings:
     rerank_doc_chars: int = field(default_factory=lambda: _env_int_range("RERANK_DOC_CHARS", 300, 1, 100000))
     rerank_min_score: float = field(default_factory=lambda: _env_float("RERANK_MIN_SCORE", 0.2))
     rerank_enabled: bool = field(default_factory=lambda: _env("RERANK_ENABLED", "1").lower() not in ("0", "false", "no"))
+    # WP4: candidate_k（cosine 每类候选池）与 rerank_k（送入重排的每类候选数）解耦；
+    # 0/unset 均回退旧行为 min(per_category, rerank_max_per_category)，不改变默认召回。
+    search_candidate_k: int = field(
+        default_factory=lambda: _env_int_valid(
+            "SEARCH_CANDIDATE_K",
+            search_config.DEFAULT_CANDIDATE_K,
+            0,
+            search_config.MAX_CANDIDATE_K,
+        )
+    )
+    search_rerank_k: int = field(
+        default_factory=lambda: _env_int_valid(
+            "SEARCH_RERANK_K", search_config.DEFAULT_RERANK_K, 0, search_config.MAX_RERANK_K
+        )
+    )
+    rerank_timeout_seconds: float = field(
+        default_factory=lambda: _env_float_valid(
+            "RERANK_TIMEOUT_SECONDS",
+            search_config.DEFAULT_RERANK_TIMEOUT_SECONDS,
+            search_config.MIN_RERANK_TIMEOUT_SECONDS,
+            search_config.MAX_RERANK_TIMEOUT_SECONDS,
+        )
+    )
     # 文号/数字类查询自动 hybrid：关键词侧并入的候选上限（全局 top-N）
     hybrid_keyword_top: int = field(default_factory=lambda: _env_int_range("HYBRID_KEYWORD_TOP", 10, 1, 100))
 
@@ -638,7 +698,9 @@ class Settings:
     # Query embedding short-TTL cache (in-process, per runtime; single-flight).
     # TTL=0 表示禁用缓存（每次重新计算），不会永不过期。
     query_embed_cache_enabled: bool = field(
-        default_factory=lambda: _env_bool("QUERY_EMBED_CACHE_ENABLED", True)
+        default_factory=lambda: _env_bool(
+            "QUERY_EMBED_CACHE_ENABLED", _env_bool("QUERY_EMBED_CACHE", True)
+        )
     )
     query_embed_cache_ttl_seconds: int = field(
         default_factory=lambda: _env_int_valid("QUERY_EMBED_CACHE_TTL_SECONDS", 300, 0, 86400)
@@ -722,6 +784,14 @@ class Settings:
     @property
     def llm_enabled(self) -> bool:
         return bool(self.llm_api_key) and not self.llm_kill_switch
+
+    def llm_stage_kill_switch(self, stage: str) -> bool:
+        """Global or per-stage LLM kill switch (unknown stages follow global only)."""
+        name = (stage or "").strip().lower()
+        if name in ("classify", "relevance", "tags", "extract", "value"):
+            if bool(getattr(self, f"llm_kill_switch_{name}", False)):
+                return True
+        return bool(self.llm_kill_switch)
 
     @property
     def llm_pricing_path(self) -> Path:

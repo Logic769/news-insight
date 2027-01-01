@@ -874,9 +874,9 @@ def ensure_stages(
                 )
                 reused += 1
                 reused_keys.append(stage_key)
-            elif superseded_skip:
-                # 旧 generation 被退役为 skipped/superseded，但 stage_key 属于当前
-                # 目标（同 stage_version/输入）：必须重新排队，不能当完成。
+            elif superseded_skip or status == "cancelled":
+                # 旧 generation 被退役为 skipped/superseded，或被用户取消：stage_key
+                # 仍属于当前目标（同 stage_version/输入）时重新排队，不能当完成。
                 conn.execute(
                     "UPDATE analysis_stage_runs SET status='queued', error_category=NULL,"
                     " error_summary='', result_ref=NULL, engine=NULL, model=NULL,"
@@ -1569,6 +1569,7 @@ def ingest_batch(
     now: dt.datetime | None = None,
     trigger: str | None = None,
     namespace: str | None = None,
+    analysis_run_id: int | None = None,
 ) -> dict[str, Any]:
     events = _parse_payload(payload)
     now_dt = now or _now_dt()
@@ -1584,7 +1585,14 @@ def ingest_batch(
     versions = stage_versions(settings)
     analysis_version = analysis_version_for(versions)
     trigger_value = trigger or "ingest"
-    state: dict[str, Any] = {"run_id": None}
+    state: dict[str, Any] = {"run_id": None, "legacy_run_id": None}
+    if analysis_run_id is not None:
+        owner_run = conn.execute(
+            "SELECT 1 FROM analysis_runs WHERE id = ?", (int(analysis_run_id),)
+        ).fetchone()
+        if owner_run is None:
+            raise ValueError(f"unknown analysis_run_id: {analysis_run_id}")
+        state["run_id"] = int(analysis_run_id)
     retired_runs: set[int] = set()
     results: list[dict[str, Any]] = []
     internal: list[dict[str, Any]] = []
@@ -2057,8 +2065,8 @@ def ingest_batch(
                     "_stages_reused": stage_result["reused"],
                 }
             )
-        if state.get("run_id") is not None:
-            run_id = int(state.get("legacy_run_id") or state["run_id"])
+        if state.get("run_id") is not None and state.get("legacy_run_id") is not None:
+            run_id = int(state["legacy_run_id"])
             detail = json.dumps(
                 {
                     "trigger": trigger_value,
@@ -2187,7 +2195,11 @@ def _build_snapshot_event(
 
 
 def build_reconcile_event(
-    *, namespace: str, article: dict[str, Any], event_id: str | None = None
+    *,
+    namespace: str,
+    article: dict[str, Any],
+    event_id: str | None = None,
+    origin: str = "reconcile",
 ) -> dict[str, Any]:
     snapshot = analysis_contract.compute_analysis_snapshot(
         namespace=namespace,
@@ -2206,4 +2218,4 @@ def build_reconcile_event(
             f"v1|{namespace}|{aid}|{snapshot['content_hash']}|{snapshot['hash_version']}".encode()
         ).hexdigest()[:40]
     )
-    return _build_snapshot_event(namespace=namespace, article=article, event_id=eid, origin="reconcile")
+    return _build_snapshot_event(namespace=namespace, article=article, event_id=eid, origin=origin)

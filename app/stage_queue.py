@@ -205,7 +205,7 @@ def _job_old_now(now_dt: dt.datetime) -> str:
 def _summarize_stage_rows(
     rows: list[Any], max_attempts: int = 3
 ) -> dict[str, Any]:
-    counts = {k: 0 for k in ("queued", "running", "retryable", "succeeded", "failed", "skipped")}
+    counts = {k: 0 for k in ("queued", "running", "retryable", "succeeded", "failed", "skipped", "cancelled")}
     by_stage: dict[str, dict[str, int]] = {}
     max_retry = 0
     total_retries = 0
@@ -248,6 +248,7 @@ def _summarize_stage_rows(
         "retryable": counts["retryable"],
         "failed": counts["failed"],
         "skipped": counts["skipped"],
+        "cancelled": counts.get("cancelled", 0),
         "percent": percent,
         "by_stage": by_stage,
     }
@@ -320,7 +321,7 @@ def _refresh_run_status(conn: sqlite3.Connection, run_id: int | None, now_iso: s
                 (now_iso, now_iso, int(run_id)),
             )
         return
-    counts = {k: 0 for k in ("queued", "running", "retryable", "succeeded", "failed", "skipped")}
+    counts = {k: 0 for k in ("queued", "running", "retryable", "succeeded", "failed", "skipped", "cancelled")}
     for r in rows:
         counts[str(r["status"])] = counts.get(str(r["status"]), 0) + 1
     superseded = sum(
@@ -364,12 +365,17 @@ def _refresh_run_status(conn: sqlite3.Connection, run_id: int | None, now_iso: s
     else:
         completed = counts["succeeded"] + effective_skipped
         final_error = ""
+        cancelled_count = counts.get("cancelled", 0)
         if counts["failed"] > 0:
             final_status = "failed" if completed == 0 else "partial"
             first_failed = next((r for r in rows if str(r["status"]) == "failed"), None)
             if first_failed is not None:
                 final_error_category = str(first_failed["error_category"] or "stage_failed")
                 final_error = str(first_failed["error_summary"] or "")[:400]
+        elif cancelled_count > 0:
+            final_status = "cancelled"
+            final_error_category = "cancelled"
+            final_error = "job_cancelled"
         elif superseded > 0:
             final_status = "cancelled"
             final_error_category = "superseded"
@@ -399,17 +405,30 @@ def _sync_linked_job(
     degraded: int,
     linked_error_category: str | None = None,
 ) -> None:
-    job_id = run["job_id"]
-    if not job_id:
-        return
-    job = conn.execute("SELECT status FROM analysis_jobs WHERE id = ?", (job_id,)).fetchone()
-    if job is None:
-        return
-    if str(job["status"]) in ("succeeded", "failed"):
+    job_ids: list[str] = []
+    try:
+        run_pk = run["id"]
+    except (KeyError, IndexError):
+        run_pk = None
+    if run_pk is not None:
+        for linked in conn.execute(
+            "SELECT id FROM analysis_jobs WHERE analysis_run_id=? ORDER BY id",
+            (int(run_pk),),
+        ).fetchall():
+            linked_id = str(linked["id"])
+            if linked_id not in job_ids:
+                job_ids.append(linked_id)
+    else:
+        primary_job = str(run["job_id"] or "")
+        if primary_job:
+            job_ids.append(primary_job)
+    if not job_ids:
         return
     if run_status in ("succeeded", "partial"):
         job_status = "succeeded"
-    elif run_status in ("failed", "cancelled", "aborted"):
+    elif run_status == "cancelled":
+        job_status = "cancelled"
+    elif run_status in ("failed", "aborted"):
         job_status = "failed"
     elif run_status == "running":
         job_status = "running"
@@ -426,9 +445,10 @@ def _sync_linked_job(
         "retryable": counts.get("retryable", 0),
         "failed": counts.get("failed", 0),
         "skipped": counts.get("skipped", 0),
+        "cancelled": counts.get("cancelled", 0),
         "percent": round(done * 100.0 / total, 1) if total else 0.0,
     }
-    terminal = job_status in ("succeeded", "failed")
+    terminal = job_status in ("succeeded", "failed", "cancelled")
     pause_message = ""
     if job_status == "queued" and str(linked_error_category or "") in (
         "circuit_open", "budget", "kill_switch"
@@ -439,24 +459,34 @@ def _sync_linked_job(
         pause_message = (
             f"{prefix}: {error_summary or linked_error_category}"[:400]
         )
-    conn.execute(
-        "UPDATE analysis_jobs SET status=?, heartbeat_at=?, partial=?, degraded=?,"
-        " error_category=COALESCE(?, error_category), progress_json=?,"
-        " retry_after_at=CASE WHEN ? IN ('succeeded','failed') THEN NULL ELSE retry_after_at END,"
-        " finished_at=CASE WHEN ? THEN COALESCE(finished_at, ?) ELSE finished_at END,"
-        " error=CASE WHEN ?='failed' THEN COALESCE(NULLIF(?, ''), error, 'stage_failed')"
-        " WHEN ?='queued' AND ?<>'' THEN ? ELSE error END"
-        " WHERE id=?",
-        (
-            job_status, now_iso, partial, 1 if degraded else 0,
-            linked_error_category,
-            json.dumps(progress, ensure_ascii=False, sort_keys=True),
-            job_status, 1 if terminal else 0, _job_old_now(now_dt),
-            job_status, error_summary[:400],
-            job_status, pause_message, pause_message,
-            job_id,
-        ),
-    )
+    progress_json = json.dumps(progress, ensure_ascii=False, sort_keys=True)
+    for job_id in job_ids:
+        job = conn.execute(
+            "SELECT status FROM analysis_jobs WHERE id = ?", (job_id,)
+        ).fetchone()
+        if job is None:
+            continue
+        if str(job["status"]) in ("succeeded", "failed", "cancelled"):
+            continue
+        conn.execute(
+            "UPDATE analysis_jobs SET status=?, heartbeat_at=?, partial=?, degraded=?,"
+            " error_category=COALESCE(?, error_category), progress_json=?,"
+            " retry_after_at=CASE WHEN ? IN ('succeeded','failed','cancelled') THEN NULL ELSE retry_after_at END,"
+            " finished_at=CASE WHEN ? THEN COALESCE(finished_at, ?) ELSE finished_at END,"
+            " error=CASE WHEN ?='failed' THEN COALESCE(NULLIF(?, ''), error, 'stage_failed')"
+            " WHEN ?='cancelled' THEN NULL"
+            " WHEN ?='queued' AND ?<>'' THEN ? ELSE error END"
+            " WHERE id=?",
+            (
+                job_status, now_iso, partial, 1 if degraded else 0,
+                linked_error_category, progress_json,
+                job_status, 1 if terminal else 0, _job_old_now(now_dt),
+                job_status, error_summary[:400],
+                job_status,
+                job_status, pause_message, pause_message,
+                job_id,
+            ),
+        )
 
 
 def refresh_run_status(
@@ -471,10 +501,10 @@ def refresh_run_status(
     if auto:
         _begin(conn)
     try:
-        exists = conn.execute(
-            "SELECT 1 FROM analysis_runs WHERE id = ?", (int(run_id),)
+        run_row = conn.execute(
+            "SELECT * FROM analysis_runs WHERE id = ?", (int(run_id),)
         ).fetchone()
-        if exists is None:
+        if run_row is None:
             if auto:
                 conn.rollback()
             return
@@ -491,6 +521,30 @@ def refresh_run_status(
                 " WHERE analysis_run_id = analysis_runs.id)",
                 (now_iso, now_iso, int(run_id)),
             )
+            updated_run = conn.execute(
+                "SELECT * FROM analysis_runs WHERE id = ?", (int(run_id),)
+            ).fetchone()
+            if updated_run is not None:
+                empty_counts = {
+                    key: 0
+                    for key in (
+                        "queued", "running", "retryable", "succeeded",
+                        "failed", "skipped", "cancelled",
+                    )
+                }
+                _sync_linked_job(
+                    conn,
+                    updated_run,
+                    str(updated_run["status"]),
+                    now_iso,
+                    current,
+                    str(updated_run["error_summary"] or ""),
+                    empty_counts,
+                    int(updated_run["degraded"] or 0)
+                    if "degraded" in updated_run.keys()
+                    else 0,
+                    updated_run["error_category"],
+                )
         else:
             _refresh_run_status(conn, int(run_id), now_iso, current)
         if auto:
@@ -661,9 +715,10 @@ def _claim_once(
                             "UPDATE analysis_jobs SET status='running', heartbeat_at=?,"
                             " error='', error_category=NULL, retry_after_at=NULL,"
                             " finished_at=NULL"
-                            " WHERE id=(SELECT job_id FROM analysis_runs WHERE id=?)"
-                            " AND status IN ('queued','running')",
-                            (now_iso, int(row["analysis_run_id"])),
+                            " WHERE (id=(SELECT job_id FROM analysis_runs WHERE id=?)"
+                            " OR analysis_run_id=?) AND status IN ('queued','running')"
+                            ,
+                            (now_iso, int(row["analysis_run_id"]), int(row["analysis_run_id"])),
                         )
                     item = dict(row)
                     item["status"] = "running"
@@ -1288,7 +1343,7 @@ def load_prior_results(conn: sqlite3.Connection, stage_row: dict[str, Any]) -> d
         out[dep] = parsed
     return out
 
-STAGE_STATES = ("queued", "running", "succeeded", "retryable", "failed", "skipped")
+STAGE_STATES = ("queued", "running", "succeeded", "retryable", "failed", "skipped", "cancelled")
 
 
 def _stage_state_row(raw: Any) -> dict[str, Any]:

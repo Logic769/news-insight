@@ -222,9 +222,24 @@ class LLMClient:
         return max(0.0, (input_tokens * inp + output_tokens * out) / 1_000_000.0)
 
     def chat_json(self, system: str, user: str, *, retries: int = 2) -> dict[str, Any]:
-        if self.settings.llm_kill_switch:
-            telemetry.mark_blocked("kill_switch", "kill_switch", settings=self.settings)
-            raise LLMError("LLM 已被 kill switch 禁用", status="kill_switch")
+        ctx = telemetry.current_context()
+        stage = ctx.get("stage") or "unknown"
+        kill_fn = getattr(self.settings, "llm_stage_kill_switch", None)
+        if callable(kill_fn):
+            stage_killed = bool(kill_fn(stage))
+        else:
+            stage_killed = bool(getattr(self.settings, "llm_kill_switch", False)) or bool(
+                getattr(self.settings, f"llm_kill_switch_{stage}", False)
+            )
+        if stage_killed:
+            global_kill = bool(getattr(self.settings, "llm_kill_switch", False))
+            reason = "kill_switch" if global_kill or stage == "unknown" else f"kill_switch:{stage}"
+            telemetry.mark_blocked("kill_switch", reason, settings=self.settings)
+            raise LLMError(
+                "LLM 已被 kill switch 禁用" if global_kill else f"LLM 阶段 {stage} 已被 kill switch 禁用",
+                status="kill_switch",
+                reason=reason,
+            )
         if not self.available:
             raise LLMError("未配置 LLM_API_KEY")
         url = f"{self.settings.llm_base_url}/chat/completions"
@@ -238,14 +253,13 @@ class LLMClient:
             "response_format": {"type": "json_object"},
         }
         input_chars = len(system or "") + len(user or "")
-        ctx = telemetry.current_context()
-        stage = ctx.get("stage") or "unknown"
         prompt_version = ctx.get("prompt_version") or ""
         job_id = str(ctx.get("job_id") or "")
         last_err: Exception | None = None
         last_status = "error"
         last_http_status: int | None = None
         last_retry_after: float | None = None
+        last_reason = ""
         for attempt in range(retries + 1):
             budget = telemetry.evaluate_budget(self.settings)
             if budget.get("hard_exceeded"):
@@ -395,6 +409,8 @@ class LLMClient:
                         prompt_version=prompt_version,
                         engine="llm",
                         model_version=self.settings.llm_model,
+                        provider=telemetry.provider_label(self.settings),
+                        operation="chat_json",
                         attempt=attempt + 1,
                         duration_ms=int(round((time.monotonic() - started) * 1000)),
                         status="success",
@@ -433,6 +449,8 @@ class LLMClient:
                     prompt_version=prompt_version,
                     engine="llm",
                     model_version=self.settings.llm_model,
+                    provider=telemetry.provider_label(self.settings),
+                    operation="chat_json",
                     attempt=attempt + 1,
                     duration_ms=int(round((time.monotonic() - started) * 1000)),
                     status=status,
@@ -465,10 +483,24 @@ class LLMClient:
                         retry_after=last_retry_after,
                     )
                 if attempt < retries:
-                    # 优先尊重网关的 Retry-After；否则指数退避，并加 ±20% 抖动避免
-                    # 100 个线程在同一秒一起重试（惊群）。
-                    base = retry_after if retry_after is not None else 0.5 * (2**attempt)
-                    delay = min(30.0, max(0.1, base)) * (0.8 + random.random() * 0.4)
+                    # Retry-After 是严格下界（不乘抖动打折）；超过允许上限时
+                    # 不提前重试，直接按当前失败结束并保留 retry_after。
+                    if retry_after is not None:
+                        max_after = float(
+                            getattr(self.settings, "llm_retry_after_max_seconds", 30.0) or 30.0
+                        )
+                        if retry_after > max_after:
+                            last_reason = "retry_after_exceeds_max"
+                            LOG.warning(
+                                "LLM %s Retry-After %.1fs 超过上限 %.1fs，停止重试",
+                                status, retry_after, max_after,
+                            )
+                            break
+                        delay = max(0.0, float(retry_after))
+                    else:
+                        # 无 Retry-After：指数退避 + ±20% 抖动避免惊群。
+                        base = 0.5 * (2**attempt)
+                        delay = min(30.0, max(0.1, base)) * (0.8 + random.random() * 0.4)
                     time.sleep(delay)
             finally:
                 if probe_granted and not circuit_recorded:
@@ -489,4 +521,5 @@ class LLMClient:
             status=last_status,
             http_status=last_http_status,
             retry_after=last_retry_after,
+            reason=last_reason,
         )
