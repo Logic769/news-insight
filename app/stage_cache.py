@@ -27,6 +27,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from app import analysis_contract
 from app.input_budget import stage_budget
@@ -378,6 +379,7 @@ def stage_config_hash(
         "llm_temperature": getattr(settings, "llm_temperature", None),
         "llm_configured": bool(getattr(settings, "llm_enabled", bool(getattr(settings, "llm_api_key", "")))),
         "llm_kill_switch": bool(getattr(settings, "llm_kill_switch", False)),
+        "llm_endpoint_fingerprint": _llm_endpoint_fingerprint(settings),
     }
     if s in ("classify", "relevance", "tags", "value"):
         # WP6 routing mode affects which engine produces the primary result:
@@ -419,6 +421,38 @@ def stage_config_hash(
             s, settings, article_id=article_id, source=source
         )
     return analysis_contract.sha256_prefixed(analysis_contract.canonical_json(base))
+
+
+def _llm_endpoint_fingerprint(settings: Any) -> str:
+    """Stable digest of the configured LLM endpoint without credentials.
+
+    Only scheme/host/port/path participate; userinfo, query, fragment and API
+    keys are never included or persisted. Switching LLM_BASE_URL therefore
+    changes the cache config hash and invalidates results produced by the old
+    endpoint.
+    """
+    raw = str(getattr(settings, "llm_base_url", "") or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return ""
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower()
+    if not scheme or not host:
+        return ""
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        port = None
+    host_part = f"[{host}]" if ":" in host else host
+    authority = host_part + (f":{port}" if port else "")
+    path = (parts.path or "").rstrip("/")
+    canonical = f"{scheme}://{authority}{path}"
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
 def build_cache_key_for_stage(
@@ -1028,12 +1062,16 @@ def mark_cache_hit(
     ch = str(content_hash or (entry.content_hash if entry is not None else components.get("content_hash") or ""))
     now_s = _iso(now)
     try:
-        conn.execute(
+        cursor = conn.execute(
             "UPDATE stage_cache SET hit_count = hit_count + 1, last_hit_at = ?"
             " WHERE cache_key = ?",
             (now_s, cache_key_str),
         )
-        if article_id:
+        updated = int(getattr(cursor, "rowcount", 0) or 0)
+        # Only link the article when the cache row still exists; a concurrent
+        # TTL/LRU/purge delete can make the UPDATE affect zero rows and the
+        # association table has no FK to clean up dangling references.
+        if article_id and updated > 0:
             conn.execute(
                 "INSERT OR IGNORE INTO stage_cache_articles"
                 " (cache_key, namespace, article_id, content_hash, linked_at)"

@@ -1281,6 +1281,10 @@ def _analyze_one(
                 for h in (hits or [])
             ],
             "extract_body_chars": extract_limit,
+            # Bind the cache key to the exact text handed to the extractor:
+            # body_html changes (with identical content/raw_content) alter
+            # extract_body in normalize modes and must not hit stale results.
+            "extract_body_hash": analysis_contract.sha256_prefixed(extract_body or ""),
             "input_budget_mode": str(getattr(settings, "input_budget_mode", "legacy") or "legacy"),
         }
         extract_cache_hit = {"hit": False}

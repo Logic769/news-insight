@@ -748,6 +748,9 @@ def search_semantic(
     # 此时 selected 只含语义候选（元数据 + cosine）；先记下它们，等 hybrid 并集
     # 完成后只对入选文章批量补正文/归一列。关键词侧候选自带 body，不需要补。
     semantic_selected = list(selected)
+    selected_by_id: dict[str, dict[str, Any]] = {
+        str(x["article_id"]): x for x in selected
+    }
     keyword_added = 0
     keyword_truncated = False
     keyword_complement = 0
@@ -779,6 +782,16 @@ def search_semantic(
                 it["article_id"],
             )
         )
+        # Keep keyword provenance for articles already recalled by the semantic
+        # side: exact keyword matches must remain eligible for a rerank slot even
+        # when their cosine rank falls outside the rerank budget.
+        for it in kw_items:
+            existing = selected_by_id.get(str(it["article_id"]))
+            if existing is not None and not existing.get("_keyword_hit"):
+                existing["_keyword_hit"] = True
+                existing["_keyword_score"] = float(
+                    (it.get("relevance") or {}).get("score", 0.0)
+                )
         seen_ids = {x["article_id"] for x in selected}
         keyword_cut = False
         for it in kw_items:
@@ -794,7 +807,10 @@ def search_semantic(
             x["body_norm"] = None
             x["_cosine"] = None
             x["_retrieval"] = "keyword"
+            x["_keyword_hit"] = True
+            x["_keyword_score"] = float((it.get("relevance") or {}).get("score", 0.0))
             selected.append(x)
+            selected_by_id[str(aid)] = x
             seen_ids.add(aid)
             keyword_added += 1
         if keyword_cut:
@@ -837,6 +853,13 @@ def search_semantic(
                 it["article_id"],
             )
         )
+        for it in kw_items:
+            existing = selected_by_id.get(str(it["article_id"]))
+            if existing is not None and not existing.get("_keyword_hit"):
+                existing["_keyword_hit"] = True
+                existing["_keyword_score"] = float(
+                    (it.get("relevance") or {}).get("score", 0.0)
+                )
         seen_ids = {x["article_id"] for x in selected}
         kw_candidates = [it for it in kw_items if it["article_id"] not in seen_ids]
         embedded_ids: set[str] = set()
@@ -864,8 +887,10 @@ def search_semantic(
             x["body_norm"] = None
             x["_cosine"] = None
             x["_retrieval"] = "keyword_complement"
+            x["_keyword_hit"] = True
             x["_keyword_score"] = float((it.get("relevance") or {}).get("score", 0.0))
             selected.append(x)
+            selected_by_id[str(aid)] = x
             seen_ids.add(aid)
             keyword_complement += 1
         keyword_groups_truncated = any(
@@ -889,6 +914,13 @@ def search_semantic(
     reranked = False
     rerank_fallback_reason = ""
     rerank_candidates = 0
+    rerank_pool: list[dict[str, Any]] = []
+    rerank_pool_ids: set[int] = set()
+    enforce_merged_budget = (
+        search_config.normalize_k(candidate_k, maximum=search_config.MAX_CANDIDATE_K) > 0
+        or search_config.normalize_k(rerank_k, maximum=search_config.MAX_RERANK_K) > 0
+        or k_candidate > k_rerank
+    )
     scoring_pool = selected
     rerank_fn = getattr(runtime, "rerank", None)
     if not rerank_enabled:
@@ -898,13 +930,51 @@ def search_semantic(
     elif k_rerank <= 0 or not selected:
         rerank_fallback_reason = "no_candidates"
     else:
-        # Candidate recall can exceed the rerank budget: only the top rerank_k per
-        # category (by stable cosine order) enter the expensive rerank stage.
-        rerank_pool = [
-            x for x in selected
-            if str(x.get("_retrieval") or "semantic") != "semantic"
-            or int(x.get("_sem_rank", 0)) < k_rerank
-        ]
+        if enforce_merged_budget:
+            # Explicit rerank quota covers the merged semantic+keyword pool. Exact
+            # keyword hits get priority for the per-category slots (widening the
+            # cosine candidate pool must not push them out of rerank); remaining
+            # slots go to the top semantic candidates by stable cosine rank.
+            by_category: dict[str, list[dict[str, Any]]] = {}
+            for item in selected:
+                by_category.setdefault(str(item.get("category") or ""), []).append(item)
+            chosen_ids: set[int] = set()
+            for items in by_category.values():
+                kw_hits = [x for x in items if x.get("_keyword_hit")]
+                kw_hits.sort(
+                    key=lambda x: (
+                        -float(x.get("_keyword_score") or 0.0),
+                        int(x.get("_sem_rank", 1 << 30)),
+                        str(x.get("article_id") or ""),
+                    )
+                )
+                sem_ranked = [
+                    x
+                    for x in items
+                    if not x.get("_keyword_hit")
+                    and str(x.get("_retrieval") or "semantic") == "semantic"
+                    and int(x.get("_sem_rank", 0)) < k_rerank
+                ]
+                sem_ranked.sort(
+                    key=lambda x: (
+                        int(x.get("_sem_rank", 0)),
+                        str(x.get("article_id") or ""),
+                    )
+                )
+                for item in (kw_hits + sem_ranked)[:k_rerank]:
+                    chosen_ids.add(id(item))
+            rerank_pool = [x for x in selected if id(x) in chosen_ids]
+        else:
+            # Legacy auto-k path: keep the historical pool composition, but a
+            # semantic candidate that is also a keyword hit stays rerank-eligible
+            # even when its cosine rank is outside the rerank budget.
+            rerank_pool = [
+                x for x in selected
+                if str(x.get("_retrieval") or "semantic") != "semantic"
+                or int(x.get("_sem_rank", 0)) < k_rerank
+                or bool(x.get("_keyword_hit"))
+            ]
+        rerank_pool_ids = {id(x) for x in rerank_pool}
         rerank_candidates = len(rerank_pool)
         docs = [
             _rerank_doc(x.get("title") or "", x.get("body"), doc_chars=rerank_doc_chars)
@@ -917,7 +987,21 @@ def search_semantic(
             for x, score in zip(rerank_pool, scores, strict=True):
                 x["_rerank_score"] = score
             reranked = True
-            scoring_pool = rerank_pool
+            if enforce_merged_budget:
+                # Budget-eligible items that did not receive a rerank slot stay in
+                # recall and are scored through their non-rerank path instead of
+                # being dropped.
+                scoring_pool = [
+                    x for x in selected
+                    if id(x) in rerank_pool_ids
+                    or bool(x.get("_keyword_hit"))
+                    or (
+                        str(x.get("_retrieval") or "semantic") == "semantic"
+                        and int(x.get("_sem_rank", 0)) < k_rerank
+                    )
+                ]
+            else:
+                scoring_pool = rerank_pool
         else:
             rerank_fallback_reason = failure_reason or "rerank_error"
             for x in selected:
@@ -936,19 +1020,25 @@ def search_semantic(
         cosine_score = x.get("_cosine")
         semantic_score = _clip01(cosine_score) if cosine_score is not None else None
         retrieval = str(x.get("_retrieval") or "semantic")
-        if reranked:
+        has_rerank = reranked and "_rerank_score" in x
+        if has_rerank:
             rerank_score = _clip01(x["_rerank_score"])
             final_score = rerank_score
         else:
             rerank_score = None
             if semantic_score is not None:
                 final_score = semantic_score
-            elif retrieval == "keyword_complement":
+                if x.get("_keyword_hit"):
+                    final_score = max(
+                        final_score, _clip01(float(x.get("_keyword_score") or 0.0))
+                    )
+            elif retrieval in ("keyword", "keyword_complement"):
                 final_score = _clip01(float(x.get("_keyword_score") or 0.0))
             else:
                 final_score = 0.0
-        if retrieval == "keyword_complement" and not reranked:
-            # 无向量但关键词命中的补集不因向量阈值被过滤掉；>0 已由关键词路径命中。
+        if x.get("_keyword_hit") and not has_rerank:
+            # 关键词命中（含无向量补集及未获重排名额的关键词命中）继续走非重排
+            # 评分路径，不因向量阈值被删除；>0 已由关键词路径命中。
             if final_score <= 0:
                 continue
         elif final_score < rerank_min_score:

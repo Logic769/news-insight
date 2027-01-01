@@ -190,7 +190,8 @@ def _exception_category(
             )
         if status == "5xx":
             return StageExecutionError(
-                "server_error", "LLM server error", retryable=True, provider_attempts=attempts,
+                "server_error", "LLM server error", retryable=True,
+                retry_after_seconds=retry_after, provider_attempts=attempts,
                 duration_ms=duration,
             )
         if status == "parse_failed":
@@ -265,7 +266,8 @@ def _provider_failure_from_state(
         )
     if status == "5xx":
         return StageExecutionError(
-            "server_error", "LLM server error", retryable=True, provider_attempts=attempts,
+            "server_error", "LLM server error", retryable=True,
+            retry_after_seconds=retry_after, provider_attempts=attempts,
             duration_ms=duration,
         )
     if status == "parse_failed":

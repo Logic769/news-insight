@@ -30,6 +30,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from app import analysis_contract
+
 LOG = logging.getLogger("news_insight.telemetry")
 
 _KEY_NAME = (
@@ -2369,25 +2371,50 @@ def build_cost_report(
         report["notes"].append(f"遥测表不可读或未迁移: {type(exc).__name__}")
         return report
     if "provider" in fields or "operation" in fields:
-        # Stage events do not carry provider/operation; attribute them when the
-        # (article_ref, stage) pair maps to exactly one observed attempt label.
-        provider_map: dict[tuple[str, str], set[str]] = defaultdict(set)
-        operation_map: dict[tuple[str, str], set[str]] = defaultdict(set)
+        # Stage events do not carry provider/operation; attribute them from the
+        # attempts of the same execution. (trace_id, job_id, article_ref, stage)
+        # keeps repeated analyses of the same article in different jobs/runs
+        # separate, instead of letting another job's provider mix labels.
+        def _exec_key(row: dict[str, Any]) -> tuple[str, str, str, str]:
+            return (
+                str(row.get("trace_id") or ""),
+                str(row.get("job_id") or ""),
+                str(row.get("article_ref") or ""),
+                str(row.get("stage") or ""),
+            )
+
+        provider_map: dict[tuple[str, str, str, str], set[str]] = defaultdict(set)
+        operation_map: dict[tuple[str, str, str, str], set[str]] = defaultdict(set)
+        legacy_provider: dict[tuple[str, str], set[str]] = defaultdict(set)
+        legacy_operation: dict[tuple[str, str], set[str]] = defaultdict(set)
         for arow in attempt_rows:
-            ap = (str(arow.get("article_ref") or ""), str(arow.get("stage") or ""))
+            ap = _exec_key(arow)
+            lp = (str(arow.get("article_ref") or ""), str(arow.get("stage") or ""))
             if arow.get("provider"):
                 provider_map[ap].add(str(arow["provider"]))
+                legacy_provider[lp].add(str(arow["provider"]))
             if arow.get("operation"):
                 operation_map[ap].add(str(arow["operation"]))
+                legacy_operation[lp].add(str(arow["operation"]))
         for srow in stage_rows:
-            sp = (str(srow.get("article_ref") or ""), str(srow.get("stage") or ""))
-            pvals = provider_map.get(sp, set())
-            ovals = operation_map.get(sp, set())
+            sp = _exec_key(srow)
+            if sp not in provider_map and sp not in operation_map:
+                # Backward compatibility for rows missing execution ids: fall
+                # back to the legacy article/stage key only when unambiguous.
+                lp = (str(srow.get("article_ref") or ""), str(srow.get("stage") or ""))
+                pvals = legacy_provider.get(lp, set())
+                ovals = legacy_operation.get(lp, set())
+            else:
+                pvals = provider_map.get(sp, set())
+                ovals = operation_map.get(sp, set())
             srow["provider"] = next(iter(pvals)) if len(pvals) == 1 else ""
             srow["operation"] = next(iter(ovals)) if len(ovals) == 1 else ""
     try:
         cache_where = " WHERE kind = 'stage' AND created_at >= ?"
-        cache_args: list[Any] = [since_str]
+        # stage_cache_events stores RFC3339 UTC timestamps ("T" separator).
+        # Compare against the same format; the wall-clock since_str with a space
+        # would lexically include boundary-day events before the lower bound.
+        cache_args: list[Any] = [analysis_contract.format_utc(start)]
         cache_rows = [
             dict(r)
             for r in conn.execute(
@@ -2431,39 +2458,39 @@ def build_cost_report(
             analyzed_success_articles = int(count_row[0] or 0) if count_row is not None else 0
         except sqlite3.Error:
             analyzed_success_articles = None
+    def _new_bucket() -> dict[str, Any]:
+        return {
+            "attempts": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_hit_attempts": 0,
+            "estimated_attempts": 0,
+            "usage_missing_attempts": 0,
+            "priced_attempts": 0,
+            "missing_cost_attempts": 0,
+            "estimated_cost_attempts": 0,
+            "cost_sum": 0.0,
+            "costs_by_currency": defaultdict(float),
+            "pricing_versions": Counter(),
+            "failed_attempts": 0,
+            "cache_tokens": 0,
+            "provider_usage_attempts": 0,
+            "failed_cost_sum": 0.0,
+            "failed_priced_attempts": 0,
+            "failed_missing_cost_attempts": 0,
+            "retry_attempts": 0,
+            "retry_cost_sum": 0.0,
+            "retry_priced_attempts": 0,
+            "retry_missing_cost_attempts": 0,
+            "latencies_ms": [],
+            "success_latencies_ms": [],
+            "article_refs": set(),
+        }
+
     buckets: dict[tuple[str, ...], dict[str, Any]] = {}
     for row in attempt_rows:
         key = _row_group_values(row, fields, is_event=False)
-        bucket = buckets.setdefault(
-            key,
-            {
-                "attempts": 0,
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "cache_hit_attempts": 0,
-                "estimated_attempts": 0,
-                "usage_missing_attempts": 0,
-                "priced_attempts": 0,
-                "missing_cost_attempts": 0,
-                "estimated_cost_attempts": 0,
-                "cost_sum": 0.0,
-                "costs_by_currency": defaultdict(float),
-                "pricing_versions": Counter(),
-                "failed_attempts": 0,
-                "cache_tokens": 0,
-                "provider_usage_attempts": 0,
-                "failed_cost_sum": 0.0,
-                "failed_priced_attempts": 0,
-                "failed_missing_cost_attempts": 0,
-                "retry_attempts": 0,
-                "retry_cost_sum": 0.0,
-                "retry_priced_attempts": 0,
-                "retry_missing_cost_attempts": 0,
-                "latencies_ms": [],
-                "success_latencies_ms": [],
-                "article_refs": set(),
-            },
-        )
+        bucket = buckets.setdefault(key, _new_bucket())
         bucket["attempts"] += 1
         bucket["input_tokens"] += int(row.get("input_tokens") or 0)
         bucket["output_tokens"] += int(row.get("output_tokens") or 0)
@@ -2544,6 +2571,12 @@ def build_cost_report(
         if engine == "cache":
             group_cache_stage_success[key] += 1
             total_cache_stage_success += 1
+    # Cache-hit stage events have no physical attempt, so their group keys do
+    # not exist in buckets yet. Emit report rows with zeroed attempt/cost counts
+    # so cache_hit_stages is visible under default engine-including grouping.
+    for key in group_cache_stage_success:
+        if key not in buckets:
+            buckets[key] = _new_bucket()
     groups: list[dict[str, Any]] = []
     totals_attempts = totals_in = totals_out = 0
     totals_cache = totals_est = totals_missing_usage = 0
@@ -2567,7 +2600,10 @@ def build_cost_report(
     def _per_1000(value: int | float, denominator: int) -> float | None:
         return round(float(value) / denominator * 1000.0, 2) if denominator else None
 
-    for key in sorted(buckets):
+    # Attempt-bearing groups keep their historical order first; cache-only
+    # (zero-attempt) groups are appended in deterministic key order.
+    ordered_keys = sorted(buckets, key=lambda k: (buckets[k]["attempts"] == 0, k))
+    for key in ordered_keys:
         bucket = buckets[key]
         attempts = int(bucket["attempts"])
         cost = round(bucket["cost_sum"], 8) if bucket["priced_attempts"] else None

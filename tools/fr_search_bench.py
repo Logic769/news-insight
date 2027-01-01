@@ -308,7 +308,7 @@ def _stage_probe(
     rerank_max_per_category: int = 3,
     rerank_enabled: bool = True,
     rerank_timeout_seconds: float = search_config.DEFAULT_RERANK_TIMEOUT_SECONDS,
-) -> tuple[dict[str, float], list[str]]:
+) -> tuple[dict[str, float], list[str], dict[str, Any]]:
     import heapq
 
     import numpy as np
@@ -393,7 +393,17 @@ def _stage_probe(
     t = time.perf_counter()
     scoring_pool = selected
     reranked = False
-    if rerank_enabled and selected and k_rerank > 0:
+    rerank_fallback_reason = ""
+    rerank_expected = False
+    rerank_fn = getattr(runtime, "rerank", None)
+    if not rerank_enabled:
+        rerank_fallback_reason = "rerank_disabled"
+    elif not callable(rerank_fn) or not getattr(runtime, "rerank_available", True):
+        rerank_fallback_reason = "rerank_unavailable"
+    elif k_rerank <= 0 or not selected:
+        rerank_fallback_reason = "no_candidates"
+    else:
+        rerank_expected = True
         pool = [
             x for x in selected
             if str(x.get("_retrieval") or "semantic") != "semantic"
@@ -403,7 +413,7 @@ def _stage_probe(
             search_semantic._rerank_doc(x.get("title") or "", x.get("body"), doc_chars=300)
             for x in pool
         ]
-        scores, _reason = search_semantic._run_rerank_bounded(
+        scores, reason = search_semantic._run_rerank_bounded(
             runtime, query_text, docs, rerank_timeout_seconds,
         )
         if scores is not None:
@@ -411,6 +421,8 @@ def _stage_probe(
                 item["_rerank_score"] = score
             scoring_pool = pool
             reranked = True
+        else:
+            rerank_fallback_reason = reason or "rerank_error"
     rerank_ms = (time.perf_counter() - t) * 1000.0
     t = time.perf_counter()
     passing: list[dict[str, Any]] = []
@@ -467,7 +479,23 @@ def _stage_probe(
         "merge": merge_ms,
         "rerank": rerank_ms,
     }
-    return timings, result_ids
+    status = {
+        "rerank_enabled": bool(rerank_enabled),
+        "rerank_expected": rerank_expected,
+        "rerank_applied": reranked,
+        "rerank_fallback_reason": rerank_fallback_reason,
+        "degraded": bool(rerank_expected and not reranked),
+    }
+    return timings, result_ids, status
+
+
+def _require_stage_probe_ok(status: dict[str, Any], *, label: str) -> None:
+    """Reject degraded (rerank timeout/error) stage-probe samples."""
+    if status.get("degraded"):
+        raise RuntimeError(
+            f"stage probe rerank degraded ({label}): "
+            f"{status.get('rerank_fallback_reason') or 'unknown'}"
+        )
 
 
 def _capture_explain(conn: sqlite3.Connection, runtime: Any, tags: list[Any], category_order: tuple[str, ...]) -> list[dict[str, Any]]:
@@ -523,6 +551,16 @@ def _measure_e2e(
         conn = db.connect(db_path)
         try:
             query_cache.clear_all_query_caches(reset_stats=True)
+            if mode == "warm":
+                # Untimed full warmup so the first timed warm sample uses the
+                # cached query embedding, like the stage probe warm path.
+                search_semantic.search_semantic(
+                    conn, raw_query="补贴政策", tags=tags, runtime=runtime,
+                    embedding_model=MODEL, rerank_model=RERANK_MODEL,
+                    category_order=category_order, per_category=20,
+                    rerank_enabled=True, query_cache_enabled=True,
+                    rerank_timeout_seconds=search_config.DEFAULT_RERANK_TIMEOUT_SECONDS,
+                )
             for idx in range(iterations):
                 if mode == "cold":
                     query_cache.clear_all_query_caches(reset_stats=True)
@@ -537,13 +575,15 @@ def _measure_e2e(
                     rerank_timeout_seconds=search_config.DEFAULT_RERANK_TIMEOUT_SECONDS,
                 )
                 elapsed = (time.perf_counter() - start) * 1000.0
+                if out["semantic"]["rerank_applied"] is not True:
+                    reason = out["semantic"].get("rerank_fallback_reason") or "unknown"
+                    raise RuntimeError(
+                        f"rerank not applied in e2e ({mode} sample {idx + 1}): {reason}"
+                    )
                 e2e_samples[mode].append(elapsed)
                 ids = [i["article_id"] for g in out["groups"] for i in g["items"]]
                 if mode == "warm" and not expected_ids:
                     expected_ids = ids
-                if out["semantic"]["rerank_applied"] is not True and idx == 0 and mode == "warm":
-                    reason = out["semantic"]["rerank_fallback_reason"]
-                    raise RuntimeError(f"rerank not applied in e2e: {reason}")
         finally:
             conn.close()
     return {
@@ -687,11 +727,16 @@ def _run_size(
                                     query_cache.clear_all_query_caches(reset_stats=True)
                                     conn.close()
                                     conn = db.connect(db_path)
-                                timings, ids = _stage_probe(
+                                timings, ids, probe_status = _stage_probe(
                                     conn, runtime=runtime, query_text="补贴政策", keyword_query="补贴",
                                     tags=tags, category_order=category_order,
                                     candidate_k=int(cfg["candidate_k"]), rerank_k=int(cfg["rerank_k"]),
                                     rerank_enabled=bool(cfg["rerank_enabled"]),
+                                )
+                                _require_stage_probe_ok(
+                                    probe_status,
+                                    label=f"{name}/{mode} sample "
+                                    f"{len(stage_ms[mode].get('rerank', [])) + 1}",
                                 )
                                 for key, value in timings.items():
                                     stage_ms[mode].setdefault(key, []).append(value)
@@ -724,7 +769,7 @@ def _run_size(
                 }
                 conn = db.connect(db_path)
                 try:
-                    _stage_timings, staged_ids = _stage_probe(
+                    _stage_timings, staged_ids, _stage_status = _stage_probe(
                         conn, runtime=runtime, query_text="补贴政策", keyword_query="补贴",
                         tags=tags, category_order=category_order, candidate_k=0, rerank_k=0,
                         rerank_enabled=False,

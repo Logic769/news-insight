@@ -94,12 +94,75 @@ def _cancel_unfinished_stages(
 def _other_active_jobs_on_run(
     conn: sqlite3.Connection, run_id: int, exclude_job_id: str
 ) -> int:
-    row = conn.execute(
-        "SELECT COUNT(*) FROM analysis_jobs WHERE analysis_run_id=? AND id<>?"
-        " AND status IN ('queued','running')",
-        (int(run_id), exclude_job_id),
-    ).fetchone()
+    try:
+        row = conn.execute(
+            "SELECT COUNT(DISTINCT j.id) FROM analysis_jobs j"
+            " WHERE j.id<>? AND j.status IN ('queued','running')"
+            " AND (j.analysis_run_id=? OR EXISTS ("
+            "   SELECT 1 FROM analysis_job_runs l"
+            "   WHERE l.job_id=j.id AND l.analysis_run_id=?))",
+            (exclude_job_id, int(run_id), int(run_id)),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM analysis_jobs WHERE analysis_run_id=? AND id<>?"
+            " AND status IN ('queued','running')",
+            (int(run_id), exclude_job_id),
+        ).fetchone()
     return int(row[0] or 0) if row is not None else 0
+
+
+_UNSET = object()
+
+
+def _update_job_row(
+    conn: sqlite3.Connection,
+    job_id: str,
+    *,
+    allowed_statuses: tuple[str, ...] | None = None,
+    status: str | None = None,
+    result: dict[str, Any] | None = None,
+    error: str | None = None,
+    started: bool = False,
+    finished: bool = False,
+    analysis_run_id: int | None = None,
+    heartbeat: bool = False,
+    retry_after_at: Any = _UNSET,
+    error_category: str | None = None,
+    partial: bool | None = None,
+    degraded: bool | None = None,
+    progress: dict[str, Any] | None = None,
+    recovery_attempts: int | None = None,
+    last_recovery_at: Any = _UNSET,
+    enqueue_complete: int | None = None,
+) -> bool:
+    """State-conditioned job update; delegates to db.update_analysis_job.
+
+    Returns False when the row was already cancelled/terminal, and leaves the
+    transaction open so linked run writes share the same boundary.
+    """
+    kwargs: dict[str, Any] = {
+        "status": status,
+        "result": result,
+        "error": error,
+        "started": started,
+        "finished": finished,
+        "analysis_run_id": analysis_run_id,
+        "heartbeat": heartbeat,
+        "error_category": error_category,
+        "partial": partial,
+        "degraded": degraded,
+        "progress": progress,
+        "recovery_attempts": recovery_attempts,
+        "enqueue_complete": enqueue_complete,
+        "allowed_statuses": allowed_statuses,
+        "commit": False,
+    }
+    if retry_after_at is not _UNSET:
+        kwargs["retry_after_at"] = retry_after_at
+    if last_recovery_at is not _UNSET:
+        kwargs["last_recovery_at"] = last_recovery_at
+    return db.update_analysis_job(conn, job_id, **kwargs)
 
 
 def _stage_job_articles(settings: Settings, limit: int) -> tuple[list[dict[str, Any]], int, int]:
@@ -168,6 +231,21 @@ def _mark_stale_legacy_jobs(
                 (int(run_id),),
             ).fetchone()
             if has_stage is not None:
+                # If the enqueue owner died before closing its marker, close it
+                # here (only when the ownership lease is free) so already
+                # accepted stages can still project a terminal job state.
+                lease = job_lease_lock(Path(data_dir), job_id)
+                if lease.acquire(blocking=False):
+                    try:
+                        changed = conn.execute(
+                            "UPDATE analysis_jobs SET enqueue_complete=1"
+                            " WHERE id=? AND COALESCE(enqueue_complete,1)=0",
+                            (job_id,),
+                        )
+                        if changed.rowcount:
+                            conn.commit()
+                    finally:
+                        lease.release()
                 stage_queue.refresh_run_status(conn, int(run_id))
                 continue
         lease = job_lease_lock(Path(data_dir), job_id)
@@ -402,7 +480,8 @@ class JobManager:
         try:
             cur = conn.execute(
                 "UPDATE analysis_jobs SET status='running',"
-                " started_at=COALESCE(started_at, ?), heartbeat_at=?"
+                " started_at=COALESCE(started_at, ?), heartbeat_at=?,"
+                " enqueue_complete=0"
                 " WHERE id=? AND status='queued'",
                 (db._now(), now_iso, job_id),
             )
@@ -425,6 +504,7 @@ class JobManager:
                 now=now_iso,
                 commit=False,
             )
+            stage_queue.link_job_run(conn, job_id, run_id, now_iso)
             conn.execute(
                 "UPDATE analysis_jobs SET analysis_run_id=? WHERE id=? AND status<>'cancelled'",
                 (run_id, job_id),
@@ -444,14 +524,30 @@ class JobManager:
             self._finish_failed(job_id, exc)
             return
         effective_run_id = int(summary.get("adopted_run_id") or run_id)
+        summary_json = (
+            json.dumps(summary, ensure_ascii=False)
+            if summary.get("scanned") is not None else None
+        )
         conn = db.connect(self.settings.db_path)
         try:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT status FROM analysis_jobs WHERE id=?", (job_id,)
+                "SELECT status, partial FROM analysis_jobs WHERE id=?", (job_id,)
             ).fetchone()
             now_iso = analysis_contract.format_utc()
             if row is not None and str(row["status"]) == "cancelled":
-                for target_run in {run_id, effective_run_id}:
+                if summary_json is not None:
+                    conn.execute(
+                        "UPDATE analysis_jobs SET enqueue_complete=1, result=? WHERE id=?",
+                        (summary_json, job_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE analysis_jobs SET enqueue_complete=1 WHERE id=?", (job_id,)
+                    )
+                target_runs = set(stage_queue.job_run_ids(conn, job_id, effective_run_id))
+                target_runs.update({int(run_id), int(effective_run_id)})
+                for target_run in sorted(target_runs):
                     if _other_active_jobs_on_run(conn, target_run, job_id):
                         continue
                     _cancel_unfinished_stages(conn, target_run, now_iso)
@@ -484,64 +580,57 @@ class JobManager:
                         " WHERE id=? AND status<>'cancelled'",
                         (effective_run_id, job_id),
                     )
-                    conn.commit()
                 else:
-                    with self._submit_lock:
-                        status_row = conn.execute(
-                            "SELECT status FROM analysis_jobs WHERE id=?", (job_id,)
-                        ).fetchone()
-                        if status_row is not None and str(status_row["status"]) not in (
-                            "cancelled", "succeeded", "failed",
-                        ):
-                            db.update_analysis_job(
-                                conn,
-                                job_id,
-                                status="failed",
-                                error="stage_run_unavailable",
-                                finished=True,
-                                heartbeat=True,
-                                retry_after_at="",
-                                error_category="internal",
-                            )
+                    _update_job_row(
+                        conn,
+                        job_id,
+                        allowed_statuses=("queued", "running"),
+                        status="failed",
+                        error="stage_run_unavailable",
+                        finished=True,
+                        heartbeat=True,
+                        retry_after_at="",
+                        error_category="internal",
+                        enqueue_complete=1,
+                    )
+                    conn.commit()
                     return
             if effective_run_id != run_id:
                 conn.execute(
                     "UPDATE analysis_jobs SET analysis_run_id=? WHERE id=? AND status<>'cancelled'",
                     (effective_run_id, job_id),
                 )
-                conn.commit()
-            stage_queue.refresh_run_status(conn, effective_run_id)
+            rejected = int((summary.get("counts") or {}).get("rejected", 0) or 0)
+            partial = bool((row["partial"] if row is not None else 0) or int(
+                summary.get("errors") or 0
+            ) > 0 or rejected > 0)
+            sets = ["enqueue_complete = 1", "partial = ?"]
+            args: list[Any] = [1 if partial else 0]
+            if summary_json is not None:
+                sets.append("result = ?")
+                args.append(summary_json)
+            args.extend([job_id, "queued", "running"])
+            conn.execute(
+                f"UPDATE analysis_jobs SET {', '.join(sets)}"
+                " WHERE id=? AND status IN (?,?)",
+                args,
+            )
             conn.commit()
-            has_stage = conn.execute(
-                "SELECT 1 FROM analysis_stage_runs WHERE analysis_run_id=? LIMIT 1",
-                (effective_run_id,),
-            ).fetchone()
-            if has_stage is None:
-                rejected = int((summary.get("counts") or {}).get("rejected", 0) or 0)
-                partial = bool(int(summary.get("errors") or 0) > 0 or rejected > 0)
-                with self._submit_lock:
-                    status_row = conn.execute(
-                        "SELECT status FROM analysis_jobs WHERE id=?", (job_id,)
-                    ).fetchone()
-                    if status_row is not None and str(status_row["status"]) != "cancelled":
-                        db.update_analysis_job(
-                            conn,
-                            job_id,
-                            status="succeeded",
-                            result=summary,
-                            error="",
-                            finished=True,
-                            heartbeat=True,
-                            retry_after_at="",
-                            error_category="",
-                            partial=partial,
-                        )
-            elif summary.get("scanned") is not None:
-                conn.execute(
-                    "UPDATE analysis_jobs SET result=? WHERE id=? AND status NOT IN ('cancelled','failed')",
-                    (json.dumps(summary, ensure_ascii=False), job_id),
-                )
-                conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+        # Enqueue marker is closed; refresh every dependent run so terminal
+        # aggregation can now project the final job state.
+        conn = db.connect(self.settings.db_path)
+        try:
+            refresh_runs = stage_queue.job_run_ids(conn, job_id, effective_run_id)
+            if int(effective_run_id) not in refresh_runs:
+                refresh_runs.append(int(effective_run_id))
+            for target_run in refresh_runs:
+                stage_queue.refresh_run_status(conn, int(target_run))
         finally:
             conn.close()
 
@@ -572,6 +661,16 @@ class JobManager:
             chunk = events[offset : offset + ingest.MAX_EVENTS_PER_BATCH]
             conn = db.connect(self.settings.db_path)
             try:
+                def _job_still_active(check_conn: sqlite3.Connection) -> bool:
+                    # Runs inside ingest_batch's own BEGIN IMMEDIATE transaction,
+                    # so cancel() cannot interleave between check and enqueue.
+                    status_row = check_conn.execute(
+                        "SELECT status FROM analysis_jobs WHERE id=?", (job_id,)
+                    ).fetchone()
+                    return status_row is not None and str(status_row["status"]) in (
+                        "queued", "running"
+                    )
+
                 result = ingest.ingest_batch(
                     conn,
                     self.settings,
@@ -579,76 +678,104 @@ class JobManager:
                     trigger="job",
                     namespace=namespace,
                     analysis_run_id=int(run_id),
+                    force=bool(force),
+                    guard=_job_still_active,
                 )
+                if result.get("aborted"):
+                    break
                 for key, value in (result.get("summary", {}).get("counts") or {}).items():
                     counts[str(key)] = counts.get(str(key), 0) + int(value)
+                link_now = analysis_contract.format_utc()
                 for item in result.get("results") or []:
                     if not isinstance(item, dict):
                         continue
                     rid = item.get("analysis_run_id")
-                    if isinstance(rid, int) and rid != int(run_id):
-                        existing_candidates.add(rid)
+                    if isinstance(rid, int):
+                        stage_queue.link_job_run(conn, job_id, rid, link_now)
+                        if rid != int(run_id):
+                            existing_candidates.add(rid)
+                conn.commit()
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
             finally:
                 conn.close()
+        adopted_run_id: int | None = None
         conn = db.connect(self.settings.db_path)
         try:
+            conn.execute("BEGIN IMMEDIATE")
             now_iso = analysis_contract.format_utc()
-            primary_has_stage = conn.execute(
-                "SELECT 1 FROM analysis_stage_runs WHERE analysis_run_id=? LIMIT 1",
-                (int(run_id),),
+            status_row = conn.execute(
+                "SELECT status FROM analysis_jobs WHERE id=?", (job_id,)
             ).fetchone()
-            adopted_run_id: int | None = None
-            if primary_has_stage is None and existing_candidates:
-                scored: list[tuple[int, int]] = []
-                for candidate_id in sorted(existing_candidates):
-                    candidate_run = conn.execute(
-                        "SELECT status FROM analysis_runs WHERE id=?",
-                        (candidate_id,),
-                    ).fetchone()
-                    if candidate_run is None or str(candidate_run["status"]) == "aborted":
-                        continue
-                    count_row = conn.execute(
-                        "SELECT COUNT(*) FROM analysis_stage_runs WHERE analysis_run_id=?",
-                        (candidate_id,),
-                    ).fetchone()
-                    count = int(count_row[0] or 0) if count_row is not None else 0
-                    if count > 0:
-                        scored.append((count, candidate_id))
-                if scored:
-                    scored.sort()
-                    adopted_run_id = int(scored[-1][1])
-            requeue_run_id = adopted_run_id if adopted_run_id is not None else int(run_id)
-            conn.execute(
-                "UPDATE analysis_stage_runs SET status='queued', error_category=NULL,"
-                " error_summary='', result_ref=NULL, engine=NULL, model=NULL, prompt_version=NULL,"
-                " fallback_reason='', degraded=0, lease_owner=NULL, lease_until=NULL,"
-                " lease_epoch=lease_epoch+1, next_attempt_at=NULL, retry_after_at=NULL,"
-                " finished_at=NULL, retry_count=0, budget_deferrals=0, updated_at=?,"
-                " queued_at=COALESCE(queued_at, ?)"
-                " WHERE analysis_run_id=? AND status='cancelled'",
-                (now_iso, now_iso, requeue_run_id),
+            job_active = (
+                status_row is not None
+                and str(status_row["status"]) in ("queued", "running")
             )
-            if adopted_run_id is not None:
+            if job_active:
+                primary_has_stage = conn.execute(
+                    "SELECT 1 FROM analysis_stage_runs WHERE analysis_run_id=? LIMIT 1",
+                    (int(run_id),),
+                ).fetchone()
+                if primary_has_stage is None and existing_candidates:
+                    scored: list[tuple[int, int]] = []
+                    for candidate_id in sorted(existing_candidates):
+                        candidate_run = conn.execute(
+                            "SELECT status FROM analysis_runs WHERE id=?",
+                            (candidate_id,),
+                        ).fetchone()
+                        if candidate_run is None or str(candidate_run["status"]) == "aborted":
+                            continue
+                        count_row = conn.execute(
+                            "SELECT COUNT(*) FROM analysis_stage_runs WHERE analysis_run_id=?",
+                            (candidate_id,),
+                        ).fetchone()
+                        count = int(count_row[0] or 0) if count_row is not None else 0
+                        if count > 0:
+                            scored.append((count, candidate_id))
+                    if scored:
+                        scored.sort()
+                        adopted_run_id = int(scored[-1][1])
+                requeue_run_id = adopted_run_id if adopted_run_id is not None else int(run_id)
+                stage_queue.link_job_run(conn, job_id, requeue_run_id, now_iso)
                 conn.execute(
-                    "UPDATE analysis_runs SET status='queued', finished_at=NULL,"
-                    " error_category=NULL, error_summary='', retry_after_at=NULL,"
-                    " lease_owner=NULL, lease_until=NULL, updated_at=?"
-                    " WHERE id=? AND status='cancelled'",
-                    (now_iso, adopted_run_id),
+                    "UPDATE analysis_stage_runs SET status='queued', error_category=NULL,"
+                    " error_summary='', result_ref=NULL, engine=NULL, model=NULL, prompt_version=NULL,"
+                    " fallback_reason='', degraded=0, lease_owner=NULL, lease_until=NULL,"
+                    " lease_epoch=lease_epoch+1, next_attempt_at=NULL, retry_after_at=NULL,"
+                    " finished_at=NULL, retry_count=0, budget_deferrals=0, updated_at=?,"
+                    " queued_at=COALESCE(queued_at, ?)"
+                    " WHERE analysis_run_id=? AND status='cancelled'",
+                    (now_iso, now_iso, requeue_run_id),
                 )
-                conn.execute(
-                    "UPDATE analysis_jobs SET analysis_run_id=?"
-                    " WHERE id=? AND status<>'cancelled'",
-                    (adopted_run_id, job_id),
-                )
-                conn.execute(
-                    "UPDATE analysis_runs SET status='aborted', error_category='merged_into_job_run',"
-                    " error_summary='merged into adopted job run',"
-                    " finished_at=COALESCE(finished_at, ?), updated_at=?"
-                    " WHERE id=? AND status IN ('queued','running')",
-                    (now_iso, now_iso, int(run_id)),
-                )
-            conn.commit()
+                if adopted_run_id is not None:
+                    conn.execute(
+                        "UPDATE analysis_runs SET status='queued', finished_at=NULL,"
+                        " error_category=NULL, error_summary='', retry_after_at=NULL,"
+                        " lease_owner=NULL, lease_until=NULL, updated_at=?"
+                        " WHERE id=? AND status='cancelled'",
+                        (now_iso, adopted_run_id),
+                    )
+                    conn.execute(
+                        "UPDATE analysis_jobs SET analysis_run_id=?"
+                        " WHERE id=? AND status<>'cancelled'",
+                        (adopted_run_id, job_id),
+                    )
+                    conn.execute(
+                        "UPDATE analysis_runs SET status='aborted', error_category='merged_into_job_run',"
+                        " error_summary='merged into adopted job run',"
+                        " finished_at=COALESCE(finished_at, ?), updated_at=?"
+                        " WHERE id=? AND status IN ('queued','running')",
+                        (now_iso, now_iso, int(run_id)),
+                    )
+                conn.commit()
+            else:
+                conn.rollback()
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
         finally:
             conn.close()
         return {
@@ -673,6 +800,7 @@ class JobManager:
         try:
             conn = db.connect(self.settings.db_path)
             try:
+                conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
                     "SELECT analysis_run_id FROM analysis_jobs WHERE id = ?", (job_id,)
                 ).fetchone()
@@ -685,11 +813,20 @@ class JobManager:
                     "SELECT status FROM analysis_jobs WHERE id=?", (job_id,)
                 ).fetchone()
                 if status_row is None or str(status_row["status"]) == "cancelled":
+                    conn.rollback()
                     return
                 if str(status_row["status"]) != "running":
-                    db.update_analysis_job(
-                        conn, job_id, status="running", started=True, heartbeat=True
-                    )
+                    if not _update_job_row(
+                        conn,
+                        job_id,
+                        allowed_statuses=("queued", "running"),
+                        status="running",
+                        started=True,
+                        heartbeat=True,
+                        enqueue_complete=1,
+                    ):
+                        conn.rollback()
+                        return
                 if run_id is not None:
                     db.update_analysis_run(
                         conn,
@@ -703,7 +840,7 @@ class JobManager:
                         attempts_delta=1,
                         commit=False,
                     )
-                    conn.commit()
+                conn.commit()
             finally:
                 conn.close()
         except Exception as exc:  # a DB error here used to leave the job queued forever
@@ -711,24 +848,32 @@ class JobManager:
             try:
                 conn = db.connect(self.settings.db_path)
                 try:
-                    db.update_analysis_job(
+                    conn.execute("BEGIN IMMEDIATE")
+                    ok = _update_job_row(
                         conn,
                         job_id,
+                        allowed_statuses=("queued", "running"),
                         status="failed",
                         error=self._error_text(exc),
                         finished=True,
                         error_category="internal",
                         heartbeat=True,
+                        enqueue_complete=1,
                     )
-                    if run_id is not None:
+                    if ok and run_id is not None:
                         db.update_analysis_run(
                             conn,
                             run_id,
                             status="failed",
                             finished=True,
                             error_category="internal",
-                            commit=True,
+                            commit=False,
                         )
+                    conn.commit()
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
                 finally:
                     conn.close()
             except Exception as exc2:
@@ -753,35 +898,41 @@ class JobManager:
         try:
             # error="" 清掉可能残留的中断文案（例如被误标后又成功写回的旧实现）。
             partial = bool(isinstance(result, dict) and int(result.get("errors") or 0) > 0)
-            with self._submit_lock:
-                status_row = conn.execute(
-                    "SELECT status FROM analysis_jobs WHERE id=?", (job_id,)
-                ).fetchone()
-                if status_row is not None and str(status_row["status"]) != "cancelled":
-                    db.update_analysis_job(
-                        conn,
-                        job_id,
-                        status="succeeded",
-                        result=result,
-                        error="",
-                        finished=True,
-                        heartbeat=True,
-                        retry_after_at="",
-                        error_category="",
-                        partial=partial,
-                    )
-                    if run_id is not None:
-                        db.update_analysis_run(
-                            conn,
-                            run_id,
-                            status="partial" if partial else "succeeded",
-                            finished=True,
-                            heartbeat=True,
-                            error_category="partial" if partial else "",
-                            error_summary="",
-                            retry_after_at="",
-                            commit=True,
-                        )
+            conn.execute("BEGIN IMMEDIATE")
+            # Condition the terminal write on an active status so a concurrent
+            # cancel() (another worker/process) cannot be overwritten back to
+            # succeeded/running.
+            ok = _update_job_row(
+                conn,
+                job_id,
+                allowed_statuses=("queued", "running"),
+                status="succeeded",
+                result=result if isinstance(result, dict) else None,
+                error="",
+                finished=True,
+                heartbeat=True,
+                retry_after_at="",
+                error_category="",
+                partial=partial,
+                enqueue_complete=1,
+            )
+            if ok and run_id is not None:
+                db.update_analysis_run(
+                    conn,
+                    run_id,
+                    status="partial" if partial else "succeeded",
+                    finished=True,
+                    heartbeat=True,
+                    error_category="partial" if partial else "",
+                    error_summary="",
+                    retry_after_at="",
+                    commit=False,
+                )
+            conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
         finally:
             conn.close()
         # 每批成功后顺手清理过期数据，长驻服务无需等重启
@@ -796,23 +947,27 @@ class JobManager:
         conn = db.connect(self.settings.db_path)
         try:
             run_id = getattr(exc, "run_id", None)
-            with self._submit_lock:
-                status_row = conn.execute(
-                    "SELECT status FROM analysis_jobs WHERE id=?", (job_id,)
-                ).fetchone()
-                if status_row is not None and str(status_row["status"]) != "cancelled":
-                    db.update_analysis_job(
-                        conn,
-                        job_id,
-                        status="failed",
-                        error=message,
-                        result={"run_id": run_id} if run_id is not None else None,
-                        finished=True,
-                        heartbeat=True,
-                        retry_after_at="",
-                        error_category="internal",
-                    )
-                    self._finish_linked_run_failed(conn, job_id, message)
+            conn.execute("BEGIN IMMEDIATE")
+            ok = _update_job_row(
+                conn,
+                job_id,
+                allowed_statuses=("queued", "running"),
+                status="failed",
+                error=message,
+                result={"run_id": run_id} if run_id is not None else None,
+                finished=True,
+                heartbeat=True,
+                retry_after_at="",
+                error_category="internal",
+                enqueue_complete=1,
+            )
+            if ok:
+                self._finish_linked_run_failed(conn, job_id, message)
+            conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -825,34 +980,38 @@ class JobManager:
         ).strftime("%Y-%m-%dT%H:%M:%S.000Z")
         conn = db.connect(self.settings.db_path)
         try:
-            with self._submit_lock:
-                status_row = conn.execute(
-                    "SELECT status FROM analysis_jobs WHERE id=?", (job_id,)
+            conn.execute("BEGIN IMMEDIATE")
+            # Never write a delayed pause back over a terminal cancelled job.
+            ok = _update_job_row(
+                conn,
+                job_id,
+                allowed_statuses=("queued", "running"),
+                status="queued",
+                error=message,
+                heartbeat=True,
+                retry_after_at=retry_at,
+                error_category=category,
+            )
+            if ok:
+                row = conn.execute(
+                    "SELECT analysis_run_id FROM analysis_jobs WHERE id = ?", (job_id,)
                 ).fetchone()
-                if status_row is not None and str(status_row["status"]) != "cancelled":
-                    db.update_analysis_job(
+                if row is not None and row["analysis_run_id"] is not None:
+                    db.update_analysis_run(
                         conn,
-                        job_id,
+                        int(row["analysis_run_id"]),
                         status="queued",
-                        error=message,
                         heartbeat=True,
-                        retry_after_at=retry_at,
                         error_category=category,
+                        error_summary=telemetry.sanitize_stored_error(message, self.settings),
+                        retry_after_at=retry_at,
+                        commit=False,
                     )
-                    row = conn.execute(
-                        "SELECT analysis_run_id FROM analysis_jobs WHERE id = ?", (job_id,)
-                    ).fetchone()
-                    if row is not None and row["analysis_run_id"] is not None:
-                        db.update_analysis_run(
-                            conn,
-                            int(row["analysis_run_id"]),
-                            status="queued",
-                            heartbeat=True,
-                            error_category=category,
-                            error_summary=telemetry.sanitize_stored_error(message, self.settings),
-                            retry_after_at=retry_at,
-                            commit=True,
-                        )
+            conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -873,7 +1032,7 @@ class JobManager:
             error_category="internal",
             error_summary=telemetry.sanitize_stored_error(message, self.settings),
             retry_after_at="",
-            commit=True,
+            commit=False,
         )
 
     def cancel(self, job_id: str) -> dict:
@@ -898,19 +1057,22 @@ class JobManager:
                 now_iso = analysis_contract.format_utc()
                 finished_old = db._now()
                 run_id = job.get("analysis_run_id")
-                if run_id is not None:
-                    if _other_active_jobs_on_run(conn, int(run_id), job_id) == 0:
-                        _cancel_unfinished_stages(conn, int(run_id), now_iso)
+                linked_runs = stage_queue.job_run_ids(
+                    conn, job_id, int(run_id) if run_id is not None else None
+                )
+                for target_run in linked_runs:
+                    if _other_active_jobs_on_run(conn, target_run, job_id) == 0:
+                        _cancel_unfinished_stages(conn, target_run, now_iso)
                         conn.execute(
                             "UPDATE analysis_runs SET status='cancelled',"
                             " finished_at=COALESCE(finished_at, ?), error_category='cancelled',"
                             " error_summary='job cancelled', retry_after_at=NULL, lease_owner=NULL,"
                             " lease_until=NULL, updated_at=? WHERE id=? AND status IN ('queued','running')",
-                            (now_iso, now_iso, int(run_id)),
+                            (now_iso, now_iso, target_run),
                         )
                 conn.execute(
                     "UPDATE analysis_jobs SET status='cancelled', finished_at=?, heartbeat_at=?,"
-                    " error=NULL, error_category=NULL, retry_after_at=NULL"
+                    " error=NULL, error_category=NULL, retry_after_at=NULL, enqueue_complete=1"
                     " WHERE id=? AND status IN ('queued','running')",
                     (finished_old, now_iso, job_id),
                 )

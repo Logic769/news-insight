@@ -706,6 +706,64 @@ def apply_repairs(
     }
 
 
+def _event_superseded_reason(
+    conn: sqlite3.Connection,
+    namespace: str,
+    ev: sqlite3.Row,
+    article_id: str,
+    content_hash: str,
+    hash_version: str,
+) -> str | None:
+    """Reject compensating an ingest event replaced by a newer generation."""
+    status = str(ev["status"] or "")
+    if status == "superseded":
+        return "event_superseded"
+    if status in ("conflict", "rejected"):
+        return "event_not_active"
+    try:
+        analyzed = conn.execute(
+            "SELECT content_hash, hash_version FROM analyzed_articles WHERE article_id=?",
+            (article_id,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        analyzed = None
+    if analyzed is not None:
+        ach = str(analyzed["content_hash"] or "")
+        ahv = str(analyzed["hash_version"] or "")
+        if (ach and ach != content_hash) or (ahv and ahv != hash_version):
+            return "event_superseded"
+    try:
+        latest = conn.execute(
+            "SELECT content_hash, hash_version FROM ingest_events"
+            " WHERE namespace=? AND article_id=? AND status IN ('accepted','duplicate')"
+            " ORDER BY rowid DESC LIMIT 1",
+            (namespace, article_id),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        latest = None
+    if latest is not None:
+        lch = str(latest["content_hash"] or "")
+        lhv = str(latest["hash_version"] or "")
+        if (lch and lch != content_hash) or (lhv and lhv != hash_version):
+            return "event_superseded"
+    try:
+        latest_input = conn.execute(
+            "SELECT content_hash, hash_version FROM analysis_article_inputs"
+            " WHERE namespace=? AND article_id=?"
+            " ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+            (namespace, article_id),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        latest_input = None
+    if latest_input is not None:
+        ich = str(latest_input["content_hash"] or "")
+        ihv = str(latest_input["hash_version"] or "")
+        if (ich and ich != content_hash) or (ihv and ihv != hash_version):
+            return "event_superseded"
+    return None
+
+
+
 def _resolve_compensation_targets(
     conn: sqlite3.Connection,
     namespace: str,
@@ -742,14 +800,21 @@ def _resolve_compensation_targets(
 
     for event_id in event_ids:
         ev = conn.execute(
-            "SELECT article_id, content_hash, hash_version FROM ingest_events"
+            "SELECT article_id, content_hash, hash_version, status FROM ingest_events"
             " WHERE namespace=? AND event_id=?",
             (namespace, event_id),
         ).fetchone()
         if ev is None:
             missing.append({"event_id": event_id, "reason": "event_not_found"})
             continue
-        _add(str(ev["article_id"]), str(ev["content_hash"]), str(ev["hash_version"]))
+        aid = str(ev["article_id"])
+        ch = str(ev["content_hash"])
+        hv = str(ev["hash_version"])
+        reason = _event_superseded_reason(conn, namespace, ev, aid, ch, hv)
+        if reason:
+            missing.append({"event_id": event_id, "article_id": aid, "reason": reason})
+            continue
+        _add(aid, ch, hv)
     for article_id in article_ids:
         _add(article_id, None, None)
     return targets, missing
@@ -798,11 +863,57 @@ def compensate_stages(
     selected_targets = targets[: max(0, int(limit))]
     versions = ingest.stage_versions(settings)
     analysis_version = ingest.analysis_version_for(versions)
+    ordered_stages = [s for s in ALL_STAGES if s in set(selected_stages)]
     items: list[dict[str, Any]] = []
     planned = 0
     written = 0
     run_id: int | None = None
     touched_runs: set[int] = set()
+
+    def _resolve_stage_analysis_version(
+        stage: str,
+        *,
+        aid: str,
+        ch: str,
+        hv: str,
+        planned_versions: dict[str, str],
+    ) -> tuple[str | None, str | None]:
+        """Pick a dependency-consistent analysis_version or reject explicitly."""
+        deps = stage_queue.STAGE_DEPENDENCIES.get(stage, ())
+        if not deps:
+            return analysis_version, None
+        seen: set[str] = set()
+        for dep in deps:
+            if dep in planned_versions:
+                seen.add(planned_versions[dep])
+                continue
+            dep_key = analysis_contract.stage_key_for(
+                namespace=ns,
+                article_id=aid,
+                content_hash=ch,
+                hash_version=hv,
+                stage=dep,
+                stage_version=versions[dep],
+            )
+            dep_row = conn.execute(
+                "SELECT status, error_category, analysis_version"
+                " FROM analysis_stage_runs WHERE stage_key=?",
+                (dep_key,),
+            ).fetchone()
+            if dep_row is None:
+                return None, f"dependency_missing:{dep}"
+            dstatus = str(dep_row["status"] or "")
+            dcat = str(dep_row["error_category"] or "")
+            usable = (
+                (dstatus in ("succeeded", "skipped") and not (dstatus == "skipped" and dcat == "superseded"))
+                or dstatus in ("queued", "running", "retryable")
+            )
+            if not usable:
+                return None, f"dependency_not_ready:{dep}"
+            seen.add(str(dep_row["analysis_version"] or ""))
+        if len(seen) != 1:
+            return None, "dependency_version_mismatch"
+        return next(iter(seen)), None
 
     def _ensure_run() -> int:
         nonlocal run_id
@@ -832,7 +943,8 @@ def compensate_stages(
             input_parts = {}
         if not isinstance(input_parts, dict):
             input_parts = {}
-        for stage in selected_stages:
+        planned_versions: dict[str, str] = {}
+        for stage in ordered_stages:
             stage_ver = versions[stage]
             stage_hash = ingest.stage_input_hash(stage, input_parts, versions)
             stage_key = analysis_contract.stage_key_for(
@@ -844,7 +956,7 @@ def compensate_stages(
                 stage_version=stage_ver,
             )
             existing = conn.execute(
-                "SELECT status, error_category, analysis_run_id, result_ref"
+                "SELECT status, error_category, analysis_run_id, result_ref, analysis_version"
                 " FROM analysis_stage_runs WHERE stage_key=?",
                 (stage_key,),
             ).fetchone()
@@ -854,14 +966,28 @@ def compensate_stages(
                 category = str(existing["error_category"] or "")
                 superseded_skip = status == "skipped" and category == "superseded"
                 if status in ("succeeded", "skipped") and not superseded_skip:
+                    planned_versions[stage] = str(
+                        existing["analysis_version"] or analysis_version
+                    )
                     item.update(action="skip", reason="already_complete", status=status)
                     items.append(item)
                     continue
                 if status in ("queued", "running", "retryable"):
+                    planned_versions[stage] = str(
+                        existing["analysis_version"] or analysis_version
+                    )
                     item.update(action="skip", reason="already_pending", status=status)
                     items.append(item)
                     continue
+                target_av, dep_error = _resolve_stage_analysis_version(
+                    stage, aid=aid, ch=ch, hv=hv, planned_versions=planned_versions
+                )
+                if dep_error or target_av is None:
+                    item.update(action="reject", reason=dep_error or "dependency_missing")
+                    items.append(item)
+                    continue
                 planned += 1
+                planned_versions[stage] = target_av
                 item.update(action="requeue", reason=f"stage_{status}", status=status)
                 if apply:
                     comp_run = _ensure_run()
@@ -880,8 +1006,9 @@ def compensate_stages(
                         " lease_owner=NULL, lease_until=NULL, lease_epoch=lease_epoch+1,"
                         " next_attempt_at=NULL, retry_after_at=NULL, finished_at=NULL,"
                         " retry_count=0, budget_deferrals=0, updated_at=?, queued_at=?,"
-                        " analysis_run_id=? WHERE stage_key=? AND status=?",
-                        (now_iso, now_iso, int(link_run), stage_key, status),
+                        " analysis_version=?, analysis_run_id=?"
+                        " WHERE stage_key=? AND status=?",
+                        (now_iso, now_iso, target_av, int(link_run), stage_key, status),
                     )
                     item["written"] = cur.rowcount > 0
                     item["run_id"] = int(link_run)
@@ -890,6 +1017,14 @@ def compensate_stages(
                         touched_runs.add(int(link_run))
                 items.append(item)
                 continue
+            target_av, dep_error = _resolve_stage_analysis_version(
+                stage, aid=aid, ch=ch, hv=hv, planned_versions=planned_versions
+            )
+            if dep_error or target_av is None:
+                item.update(action="reject", reason=dep_error or "dependency_missing")
+                items.append(item)
+                continue
+            planned_versions[stage] = target_av
             candidates = conn.execute(
                 "SELECT stage_key, status, engine, model, prompt_version, result_ref, degraded"
                 " FROM analysis_stage_runs WHERE namespace=? AND article_id=? AND stage=?"
@@ -933,7 +1068,7 @@ def compensate_stages(
                         " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (
                             stage_key, ns, aid, ch, hv, raw_parts, stage, stage_ver,
-                            analysis_version, stage_hash, reused_status, 0, "cache",
+                            target_av, stage_hash, reused_status, 0, "cache",
                             str(candidate["model"] or ""), str(candidate["prompt_version"] or ""),
                             candidate_ref, comp_run, None, now_iso, now_iso,
                             now_iso, now_iso, str(candidate["stage_key"]),
@@ -957,7 +1092,7 @@ def compensate_stages(
                     " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         stage_key, ns, aid, ch, hv, raw_parts, stage, stage_ver,
-                        analysis_version, stage_hash, "queued", 0, comp_run, None,
+                        target_av, stage_hash, "queued", 0, comp_run, None,
                         now_iso, now_iso, now_iso,
                     ),
                 )

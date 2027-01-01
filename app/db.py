@@ -276,7 +276,8 @@ CREATE TABLE IF NOT EXISTS analysis_jobs (
     degraded    INTEGER NOT NULL DEFAULT 0,
     progress_json TEXT,
     recovery_attempts INTEGER NOT NULL DEFAULT 0,
-    last_recovery_at TEXT
+    last_recovery_at TEXT,
+    enqueue_complete INTEGER NOT NULL DEFAULT 1
 );
 
 -- WP4 运行/作业账本：把 ingest 批次、/v1/jobs 作业与阶段队列关联起来。
@@ -305,6 +306,18 @@ CREATE TABLE IF NOT EXISTS analysis_runs (
     created_at       TEXT NOT NULL,
     updated_at       TEXT NOT NULL
 );
+
+-- Explicit job -> run dependencies: a job can depend on stages owned by
+-- multiple runs (reused generations), so terminal aggregation and cancel must
+-- consult every linked run instead of a single analysis_run_id.
+CREATE TABLE IF NOT EXISTS analysis_job_runs (
+    job_id          TEXT NOT NULL,
+    analysis_run_id INTEGER NOT NULL,
+    created_at      TEXT NOT NULL,
+    PRIMARY KEY (job_id, analysis_run_id)
+);
+CREATE INDEX IF NOT EXISTS idx_analysis_job_runs_run
+    ON analysis_job_runs(analysis_run_id, job_id);
 
 CREATE INDEX IF NOT EXISTS idx_tags_tag ON article_tags(tag);
 CREATE INDEX IF NOT EXISTS idx_analysis_jobs_status ON analysis_jobs(status, created_at);
@@ -968,6 +981,7 @@ _TABLE_ADDED_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("progress_json", "TEXT"),
         ("recovery_attempts", "INTEGER NOT NULL DEFAULT 0"),
         ("last_recovery_at", "TEXT"),
+        ("enqueue_complete", "INTEGER NOT NULL DEFAULT 1"),
     ),
     "ingest_events": (
         ("source_seq", "INTEGER"),
@@ -1727,7 +1741,10 @@ def update_analysis_job(
     progress: dict[str, Any] | None = None,
     recovery_attempts: int | None = None,
     last_recovery_at: str | None | object = _UNSET,
-) -> None:
+    enqueue_complete: int | None = None,
+    allowed_statuses: tuple[str, ...] | None = None,
+    commit: bool = True,
+) -> bool:
     sets: list[str] = []
     args: list[Any] = []
     if status is not None:
@@ -1772,11 +1789,21 @@ def update_analysis_job(
     if last_recovery_at is not _UNSET:
         sets.append("last_recovery_at = ?")
         args.append(last_recovery_at or None)
+    if enqueue_complete is not None:
+        sets.append("enqueue_complete = ?")
+        args.append(int(enqueue_complete))
     if not sets:
-        return
+        return False
+    where = "id = ?"
     args.append(job_id)
-    conn.execute(f"UPDATE analysis_jobs SET {', '.join(sets)} WHERE id = ?", args)
-    conn.commit()
+    if allowed_statuses:
+        placeholders = ",".join("?" for _ in allowed_statuses)
+        where += f" AND status IN ({placeholders})"
+        args.extend(allowed_statuses)
+    cur = conn.execute(f"UPDATE analysis_jobs SET {', '.join(sets)} WHERE {where}", args)
+    if commit:
+        conn.commit()
+    return cur.rowcount > 0
 
 
 def _job_row(row: sqlite3.Row) -> dict[str, Any]:
@@ -3486,6 +3513,11 @@ def prune_old_data(
                     " AND substr(replace(COALESCE(finished_at, created_at), 'T', ' '), 1, 19) < ?",
                     (cutoff,),
                 ).rowcount
+            )
+            # Job dependency links have no FK; drop links of pruned jobs.
+            conn.execute(
+                "DELETE FROM analysis_job_runs WHERE job_id NOT IN"
+                " (SELECT id FROM analysis_jobs)"
             )
             counts["llm_attempts"] = int(
                 conn.execute(

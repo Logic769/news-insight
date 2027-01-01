@@ -104,12 +104,15 @@ def process_memory() -> dict[str, int | None]:
         except OSError:
             return {"working_set_bytes": None, "peak_working_set_bytes": None}
     try:
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return {"working_set_bytes": None, "peak_working_set_bytes": None}
         counters = _PROCESS_MEMORY_COUNTERS()
         counters.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = windll.kernel32
         kernel32.GetCurrentProcess.restype = wintypes.HANDLE
         handle = kernel32.GetCurrentProcess()
-        get_info = ctypes.windll.psapi.GetProcessMemoryInfo
+        get_info = windll.psapi.GetProcessMemoryInfo
         get_info.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESS_MEMORY_COUNTERS), wintypes.DWORD]
         get_info.restype = wintypes.BOOL
         ok = get_info(handle, ctypes.byref(counters), counters.cb)

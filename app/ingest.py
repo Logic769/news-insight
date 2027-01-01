@@ -1011,6 +1011,46 @@ def _latest_legacy_generation_event(
     ).fetchone()
 
 
+def _requeue_generation_for_force(
+    conn: sqlite3.Connection,
+    *,
+    namespace: str,
+    article_id: str,
+    content_hash: str,
+    hash_version: str,
+    versions: dict[str, str],
+    now_iso: str,
+) -> int:
+    """Requeue terminal stages of the current generation for an explicit force run.
+
+    Running stages keep their lease owner/epoch so completion fencing is
+    unaffected; only terminal/retryable rows are reset to queued.
+    """
+    changed = 0
+    for stage in ALL_STAGES:
+        stage_key = analysis_contract.stage_key_for(
+            namespace=namespace,
+            article_id=article_id,
+            content_hash=content_hash,
+            hash_version=hash_version,
+            stage=stage,
+            stage_version=versions[stage],
+        )
+        cur = conn.execute(
+            "UPDATE analysis_stage_runs SET status='queued', error_category=NULL,"
+            " error_summary='', result_ref=NULL, engine=NULL, model=NULL,"
+            " prompt_version=NULL, fallback_reason='', degraded=0,"
+            " lease_owner=NULL, lease_until=NULL, lease_epoch=lease_epoch+1,"
+            " next_attempt_at=NULL, retry_after_at=NULL, finished_at=NULL,"
+            " retry_count=0, budget_deferrals=0, updated_at=?, queued_at=?"
+            " WHERE stage_key=? AND status IN"
+            " ('succeeded','skipped','failed','cancelled','retryable')",
+            (now_iso, now_iso, stage_key),
+        )
+        changed += int(cur.rowcount or 0)
+    return changed
+
+
 def _generation_required_stages_ready(
     conn: sqlite3.Connection,
     *,
@@ -1570,6 +1610,8 @@ def ingest_batch(
     trigger: str | None = None,
     namespace: str | None = None,
     analysis_run_id: int | None = None,
+    force: bool = False,
+    guard: Any = None,
 ) -> dict[str, Any]:
     events = _parse_payload(payload)
     now_dt = now or _now_dt()
@@ -1610,6 +1652,24 @@ def ingest_batch(
     own_tx = not conn.in_transaction
     if own_tx:
         conn.execute("BEGIN IMMEDIATE")
+    if guard is not None and not bool(guard(conn)):
+        if own_tx:
+            conn.rollback()
+        return {
+            "results": [],
+            "internal": [],
+            "summary": {
+                "schema_version": 1,
+                "namespace": ns,
+                "batch_size": 0,
+                "counts": counts,
+                "analysis_version": analysis_version,
+                "received_at": now_iso,
+            },
+            "metrics": metrics,
+            "http_status": 200,
+            "aborted": True,
+        }
 
     def _emit_terminal(
         ev: dict[str, Any],
@@ -1904,6 +1964,33 @@ def ingest_batch(
                     )
                     continue
 
+            force_requeue = False
+            if force and (
+                (
+                    latest is not None
+                    and str(latest["content_hash"]) == ev["content_hash"]
+                    and str(latest["hash_version"]) == ev["hash_version"]
+                )
+                or (
+                    analyzed is not None
+                    and str(analyzed["content_hash"] or "") == ev["content_hash"]
+                    and str(analyzed["hash_version"] or "") == ev["hash_version"]
+                )
+            ):
+                # Explicit force rerun: requeue terminal stages of the current
+                # generation instead of returning duplicate_generation. Running
+                # stages are left untouched so lease fencing stays intact.
+                _requeue_generation_for_force(
+                    conn,
+                    namespace=ns,
+                    article_id=ev["article_id"],
+                    content_hash=ev["content_hash"],
+                    hash_version=ev["hash_version"],
+                    versions=versions,
+                    now_iso=now_iso,
+                )
+                force_requeue = True
+
             projected_complete = bool(
                 analyzed is not None
                 and (analyzed["content_hash"] or "") == ev["content_hash"]
@@ -1920,7 +2007,7 @@ def ingest_batch(
                 and latest["hash_version"] == ev["hash_version"]
                 and latest_av == analysis_version
             )
-            if projected_complete:
+            if projected_complete and not force_requeue:
                 _upsert_article_input(conn, ev, ev["input_parts_json"], now_iso)
                 conn.execute(
                     "UPDATE analyzed_articles SET source_updated_at = ?,"
@@ -1945,7 +2032,7 @@ def ingest_batch(
                 )
                 continue
 
-            if same_target and latest is not None:
+            if same_target and latest is not None and not force_requeue:
                 status = "duplicate"
                 reason = "duplicate_generation"
                 analysis_run_id = (

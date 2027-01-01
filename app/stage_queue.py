@@ -394,6 +394,79 @@ def _refresh_run_status(conn: sqlite3.Connection, run_id: int | None, now_iso: s
     )
 
 
+def _row_get(row: Any, key: str, default: Any = None) -> Any:
+    try:
+        return row[key]
+    except (KeyError, IndexError):
+        return default
+
+
+def link_job_run(
+    conn: sqlite3.Connection, job_id: str | None, run_id: int | None,
+    now_iso: str | None = None,
+) -> None:
+    """Record that a job depends on stages owned by this run (idempotent)."""
+    if job_id is None or run_id is None:
+        return
+    conn.execute(
+        "INSERT OR IGNORE INTO analysis_job_runs (job_id, analysis_run_id, created_at)"
+        " VALUES (?,?,?)",
+        (str(job_id), int(run_id), now_iso or analysis_contract.format_utc()),
+    )
+
+
+def job_run_ids(
+    conn: sqlite3.Connection, job_id: str, primary_run_id: int | None = None
+) -> list[int]:
+    ids: set[int] = set()
+    if primary_run_id is not None:
+        try:
+            ids.add(int(primary_run_id))
+        except (TypeError, ValueError):
+            pass
+    try:
+        rows = conn.execute(
+            "SELECT analysis_run_id FROM analysis_job_runs WHERE job_id = ?",
+            (str(job_id),),
+        ).fetchall()
+        for row in rows:
+            if row[0] is not None:
+                ids.add(int(row[0]))
+    except sqlite3.OperationalError:
+        pass
+    return sorted(ids)
+
+
+def linked_job_ids_for_run(conn: sqlite3.Connection, run_id: int) -> list[str]:
+    try:
+        rows = conn.execute(
+            "SELECT id FROM analysis_jobs WHERE analysis_run_id=?"
+            " UNION SELECT job_id FROM analysis_job_runs WHERE analysis_run_id=?"
+            " ORDER BY 1",
+            (int(run_id), int(run_id)),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        rows = conn.execute(
+            "SELECT id FROM analysis_jobs WHERE analysis_run_id=? ORDER BY id",
+            (int(run_id),),
+        ).fetchall()
+    return [str(row[0]) for row in rows if row[0]]
+
+
+def _enqueue_incomplete_for_run(conn: sqlite3.Connection, run_id: int) -> bool:
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM analysis_jobs j WHERE j.status IN ('queued','running')"
+            " AND COALESCE(j.enqueue_complete, 1) = 0 AND (j.analysis_run_id=?"
+            " OR EXISTS (SELECT 1 FROM analysis_job_runs l"
+            "   WHERE l.job_id=j.id AND l.analysis_run_id=?)) LIMIT 1",
+            (int(run_id), int(run_id)),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return False
+    return row is not None
+
+
 def _sync_linked_job(
     conn: sqlite3.Connection,
     run: Any,
@@ -405,69 +478,149 @@ def _sync_linked_job(
     degraded: int,
     linked_error_category: str | None = None,
 ) -> None:
-    job_ids: list[str] = []
-    try:
-        run_pk = run["id"]
-    except (KeyError, IndexError):
-        run_pk = None
-    if run_pk is not None:
-        for linked in conn.execute(
-            "SELECT id FROM analysis_jobs WHERE analysis_run_id=? ORDER BY id",
-            (int(run_pk),),
-        ).fetchall():
-            linked_id = str(linked["id"])
-            if linked_id not in job_ids:
-                job_ids.append(linked_id)
-    else:
-        primary_job = str(run["job_id"] or "")
-        if primary_job:
-            job_ids.append(primary_job)
-    if not job_ids:
-        return
-    if run_status in ("succeeded", "partial"):
-        job_status = "succeeded"
-    elif run_status == "cancelled":
-        job_status = "cancelled"
-    elif run_status in ("failed", "aborted"):
-        job_status = "failed"
-    elif run_status == "running":
-        job_status = "running"
-    else:
-        job_status = "queued"
-    partial = 1 if run_status == "partial" else 0
-    total = sum(counts.values())
-    done = counts.get("succeeded", 0) + counts.get("failed", 0) + counts.get("skipped", 0)
-    progress = {
-        "total": total,
-        "succeeded": counts.get("succeeded", 0),
-        "running": counts.get("running", 0),
-        "queued": counts.get("queued", 0),
-        "retryable": counts.get("retryable", 0),
-        "failed": counts.get("failed", 0),
-        "skipped": counts.get("skipped", 0),
-        "cancelled": counts.get("cancelled", 0),
-        "percent": round(done * 100.0 / total, 1) if total else 0.0,
-    }
-    terminal = job_status in ("succeeded", "failed", "cancelled")
-    pause_message = ""
-    if job_status == "queued" and str(linked_error_category or "") in (
-        "circuit_open", "budget", "kill_switch"
-    ):
-        from app import db as db_mod
+    """Project terminal/active run state onto every job linked to this run.
 
-        prefix = db_mod.pause_error_prefix(linked_error_category)
-        pause_message = (
-            f"{prefix}: {error_summary or linked_error_category}"[:400]
-        )
-    progress_json = json.dumps(progress, ensure_ascii=False, sort_keys=True)
+    A job may depend on stages spread across multiple runs (reused generations);
+    aggregate all linked runs and defer terminal states until enqueue completes.
+    """
+    run_pk = _row_get(run, "id")
+    if run_pk is not None:
+        job_ids = linked_job_ids_for_run(conn, int(run_pk))
+    else:
+        primary_job = str(_row_get(run, "job_id", "") or "")
+        job_ids = [primary_job] if primary_job else []
     for job_id in job_ids:
         job = conn.execute(
-            "SELECT status FROM analysis_jobs WHERE id = ?", (job_id,)
+            "SELECT * FROM analysis_jobs WHERE id = ?", (job_id,)
         ).fetchone()
         if job is None:
             continue
-        if str(job["status"]) in ("succeeded", "failed", "cancelled"):
+        current_status = str(job["status"] or "")
+        if current_status in ("succeeded", "failed", "cancelled"):
             continue
+        primary_run = job["analysis_run_id"] if "analysis_run_id" in job.keys() else None
+        run_ids = job_run_ids(conn, job_id, primary_run)
+        if run_pk is not None and int(run_pk) not in run_ids:
+            run_ids.append(int(run_pk))
+        run_rows: list[Any] = []
+        if run_ids:
+            placeholders = ",".join("?" for _ in run_ids)
+            run_rows = conn.execute(
+                f"SELECT * FROM analysis_runs WHERE id IN ({placeholders}) ORDER BY id",
+                tuple(run_ids),
+            ).fetchall()
+        usable = [
+            r for r in run_rows
+            if not (
+                str(r["status"] or "") == "aborted"
+                and str(r["error_category"] or "") == "merged_into_job_run"
+            )
+        ]
+        if not usable:
+            usable = list(run_rows) or [run]
+        statuses = [str(r["status"] or "") for r in usable]
+        active = [r for r in usable if str(r["status"] or "") in ("queued", "running")]
+        run_partial = any(s == "partial" for s in statuses)
+        job_error_category: str | None = None
+        job_error_summary = ""
+        if active:
+            job_status = "running" if any(s == "running" for s in statuses) else "queued"
+            for r in usable:
+                cat = str(r["error_category"] or "")
+                if str(r["status"] or "") == "queued" and cat in (
+                    "circuit_open", "budget", "kill_switch"
+                ):
+                    job_error_category = cat
+                    job_error_summary = str(r["error_summary"] or "")
+                    break
+            if job_error_category is None and str(linked_error_category or "") in (
+                "circuit_open", "budget", "kill_switch"
+            ):
+                job_error_category = str(linked_error_category)
+                job_error_summary = str(error_summary or "")
+        else:
+            if any(s in ("failed", "aborted") for s in statuses):
+                job_status = "failed"
+                first = next(
+                    r for r in usable if str(r["status"] or "") in ("failed", "aborted")
+                )
+                job_error_category = str(first["error_category"] or "stage_failed")
+                job_error_summary = str(first["error_summary"] or "")[:400]
+            elif any(s == "cancelled" for s in statuses):
+                job_status = "cancelled"
+                job_error_category = "cancelled"
+                job_error_summary = "job_cancelled"
+            else:
+                job_status = "succeeded"
+        agg_counts = {
+            k: 0 for k in (
+                "queued", "running", "retryable", "succeeded",
+                "failed", "skipped", "cancelled",
+            )
+        }
+        agg_degraded = 0
+        if run_ids:
+            placeholders = ",".join("?" for _ in run_ids)
+            try:
+                for row in conn.execute(
+                    "SELECT status, COUNT(*) AS n FROM analysis_stage_runs"
+                    f" WHERE analysis_run_id IN ({placeholders}) GROUP BY status",
+                    tuple(run_ids),
+                ):
+                    key = str(row["status"])
+                    agg_counts[key] = agg_counts.get(key, 0) + int(row["n"] or 0)
+                drow = conn.execute(
+                    "SELECT COALESCE(MAX(degraded), 0) FROM analysis_stage_runs"
+                    f" WHERE analysis_run_id IN ({placeholders})",
+                    tuple(run_ids),
+                ).fetchone()
+                agg_degraded = int(drow[0] or 0) if drow is not None else 0
+            except sqlite3.OperationalError:
+                pass
+        total = sum(agg_counts.values())
+        done = (
+            agg_counts["succeeded"] + agg_counts["failed"] + agg_counts["skipped"]
+        )
+        progress = {
+            "total": total,
+            "succeeded": agg_counts["succeeded"],
+            "running": agg_counts["running"],
+            "queued": agg_counts["queued"],
+            "retryable": agg_counts["retryable"],
+            "failed": agg_counts["failed"],
+            "skipped": agg_counts["skipped"],
+            "cancelled": agg_counts["cancelled"],
+            "percent": round(done * 100.0 / total, 1) if total else 0.0,
+        }
+        progress_json = json.dumps(progress, ensure_ascii=False, sort_keys=True)
+        existing_partial = int(job["partial"] or 0) if "partial" in job.keys() else 0
+        partial = 1 if run_partial else 0
+        if job_status in ("succeeded", "queued", "running") and existing_partial:
+            partial = 1
+        enqueue_complete = 1
+        if "enqueue_complete" in job.keys():
+            raw_complete = job["enqueue_complete"]
+            enqueue_complete = 1 if raw_complete is None else int(raw_complete)
+        terminal = job_status in ("succeeded", "failed", "cancelled")
+        if terminal and enqueue_complete == 0:
+            # Enqueue is still accepting chunks; keep the job active while
+            # stages already accepted continue to run and report progress.
+            conn.execute(
+                "UPDATE analysis_jobs SET heartbeat_at=?, degraded=?, progress_json=?"
+                " WHERE id=? AND status IN ('queued','running')",
+                (now_iso, 1 if agg_degraded else 0, progress_json, job_id),
+            )
+            continue
+        pause_message = ""
+        if job_status == "queued" and str(job_error_category or "") in (
+            "circuit_open", "budget", "kill_switch"
+        ):
+            from app import db as db_mod
+
+            prefix = db_mod.pause_error_prefix(job_error_category)
+            pause_message = (
+                f"{prefix}: {job_error_summary or job_error_category}"[:400]
+            )
         conn.execute(
             "UPDATE analysis_jobs SET status=?, heartbeat_at=?, partial=?, degraded=?,"
             " error_category=COALESCE(?, error_category), progress_json=?,"
@@ -476,12 +629,12 @@ def _sync_linked_job(
             " error=CASE WHEN ?='failed' THEN COALESCE(NULLIF(?, ''), error, 'stage_failed')"
             " WHEN ?='cancelled' THEN NULL"
             " WHEN ?='queued' AND ?<>'' THEN ? ELSE error END"
-            " WHERE id=?",
+            " WHERE id=? AND status IN ('queued','running')",
             (
-                job_status, now_iso, partial, 1 if degraded else 0,
-                linked_error_category, progress_json,
+                job_status, now_iso, partial, 1 if agg_degraded else 0,
+                job_error_category, progress_json,
                 job_status, 1 if terminal else 0, _job_old_now(now_dt),
-                job_status, error_summary[:400],
+                job_status, job_error_summary[:400],
                 job_status,
                 job_status, pause_message, pause_message,
                 job_id,
@@ -513,38 +666,51 @@ def refresh_run_status(
             (int(run_id),),
         ).fetchone()
         if has_stage is None:
-            conn.execute(
-                "UPDATE analysis_runs SET status='succeeded',"
-                " finished_at=COALESCE(finished_at, ?), updated_at=?"
-                " WHERE id=? AND status='queued'"
-                " AND NOT EXISTS (SELECT 1 FROM analysis_stage_runs"
-                " WHERE analysis_run_id = analysis_runs.id)",
-                (now_iso, now_iso, int(run_id)),
-            )
-            updated_run = conn.execute(
-                "SELECT * FROM analysis_runs WHERE id = ?", (int(run_id),)
-            ).fetchone()
-            if updated_run is not None:
-                empty_counts = {
-                    key: 0
-                    for key in (
-                        "queued", "running", "retryable", "succeeded",
-                        "failed", "skipped", "cancelled",
+            if _enqueue_incomplete_for_run(conn, int(run_id)):
+                # The enqueue loop has not closed its marker yet; an empty run
+                # is not final until then.
+                current_run = conn.execute(
+                    "SELECT * FROM analysis_runs WHERE id = ?", (int(run_id),)
+                ).fetchone()
+                if current_run is not None:
+                    _sync_linked_job(
+                        conn, current_run, str(current_run["status"]), now_iso, current,
+                        str(current_run["error_summary"] or ""), {}, 0,
+                        current_run["error_category"],
                     )
-                }
-                _sync_linked_job(
-                    conn,
-                    updated_run,
-                    str(updated_run["status"]),
-                    now_iso,
-                    current,
-                    str(updated_run["error_summary"] or ""),
-                    empty_counts,
-                    int(updated_run["degraded"] or 0)
-                    if "degraded" in updated_run.keys()
-                    else 0,
-                    updated_run["error_category"],
+            else:
+                conn.execute(
+                    "UPDATE analysis_runs SET status='succeeded',"
+                    " finished_at=COALESCE(finished_at, ?), updated_at=?"
+                    " WHERE id=? AND status='queued'"
+                    " AND NOT EXISTS (SELECT 1 FROM analysis_stage_runs"
+                    " WHERE analysis_run_id = analysis_runs.id)",
+                    (now_iso, now_iso, int(run_id)),
                 )
+                updated_run = conn.execute(
+                    "SELECT * FROM analysis_runs WHERE id = ?", (int(run_id),)
+                ).fetchone()
+                if updated_run is not None:
+                    empty_counts = {
+                        key: 0
+                        for key in (
+                            "queued", "running", "retryable", "succeeded",
+                            "failed", "skipped", "cancelled",
+                        )
+                    }
+                    _sync_linked_job(
+                        conn,
+                        updated_run,
+                        str(updated_run["status"]),
+                        now_iso,
+                        current,
+                        str(updated_run["error_summary"] or ""),
+                        empty_counts,
+                        int(updated_run["degraded"] or 0)
+                        if "degraded" in updated_run.keys()
+                        else 0,
+                        updated_run["error_category"],
+                    )
         else:
             _refresh_run_status(conn, int(run_id), now_iso, current)
         if auto:
@@ -793,6 +959,41 @@ def _check_lease(conn: sqlite3.Connection, handle: LeaseHandle, worker_id: str) 
     return row
 
 
+def _stage_generation_is_stale(conn: sqlite3.Connection, row: Any) -> bool:
+    """True when a newer accepted generation superseded this stage's input."""
+    article_id = str(row["article_id"])
+    content_hash = str(row["content_hash"] or "")
+    hash_version = str(row["hash_version"] or "")
+    namespace = str(row["namespace"] or "news")
+    try:
+        latest = conn.execute(
+            "SELECT content_hash, hash_version FROM ingest_events"
+            " WHERE namespace=? AND article_id=? AND status IN ('accepted','duplicate')"
+            " ORDER BY rowid DESC LIMIT 1",
+            (namespace, article_id),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        latest = None
+    if latest is not None:
+        lch = str(latest["content_hash"] or "")
+        lhv = str(latest["hash_version"] or "")
+        if (lch and lch != content_hash) or (lhv and lhv != hash_version):
+            return True
+    try:
+        analyzed = conn.execute(
+            "SELECT content_hash, hash_version FROM analyzed_articles WHERE article_id=?",
+            (article_id,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        analyzed = None
+    if analyzed is not None:
+        ach = str(analyzed["content_hash"] or "")
+        ahv = str(analyzed["hash_version"] or "")
+        if (ach and ach != content_hash) or (ahv and ahv != hash_version):
+            return True
+    return False
+
+
 def complete_stage(
     conn: sqlite3.Connection,
     handle: LeaseHandle,
@@ -835,6 +1036,26 @@ def complete_stage(
         if row is None:
             conn.rollback()
             return {"applied": False, "lost_lease": True, "status": "lost"}
+        if embedding is not None and _stage_generation_is_stale(conn, row):
+            # The article moved on to a newer generation after this stage was
+            # claimed; never let a historical vector overwrite the current one.
+            cur = conn.execute(
+                "UPDATE analysis_stage_runs SET status='skipped', error_category='superseded',"
+                " error_summary='generation_superseded', lease_owner=NULL, lease_until=NULL,"
+                " next_attempt_at=NULL, retry_after_at=NULL, finished_at=?, updated_at=?"
+                " WHERE stage_key=? AND status='running' AND lease_owner=? AND lease_epoch=?",
+                (now_iso, now_iso, handle.stage_key, worker_id, int(handle.lease_epoch)),
+            )
+            if cur.rowcount == 1:
+                _refresh_run_status(conn, row["analysis_run_id"], now_iso, current)
+            conn.commit()
+            return {
+                "applied": cur.rowcount == 1,
+                "status": "skipped",
+                "reason": "generation_superseded",
+                "lost_lease": cur.rowcount != 1,
+                "stale_generation": True,
+            }
         if too_large:
             outcome = _apply_failure(
                 conn, row, worker_id=worker_id, handle=handle,
