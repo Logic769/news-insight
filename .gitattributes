@@ -1,0 +1,4 @@
+# Files hashed by supply-chain SBOM must keep exact LF bytes on all platforms
+requirements.lock -text
+MODEL_MANIFEST.json -text
+docs/supply-chain/** -text
