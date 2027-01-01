@@ -17,7 +17,7 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
-from app import analysis_contract, db, ingest, stage_cache, stage_queue, telemetry
+from app import analysis_contract, db, ingest, namespace_guard, stage_cache, stage_queue, telemetry
 from app.llm import LLMBudgetExceeded, LLMCircuitOpen, LLMClient, LLMError, LLMPauseError
 from app.settings import Settings, load_settings, normalize_stage_settings
 from app.stage_executors import (
@@ -116,10 +116,17 @@ class StageWorkerPool:
         self._executor = executor or execute_stage
         self._clock = clock
         self._rng = rng if rng is not None else random.Random()
-        self._namespace = namespace or analysis_contract.configured_namespace()
+        self._namespace = analysis_contract.validate_namespace(
+            namespace if namespace is not None else analysis_contract.configured_namespace()
+        )
         self._sleep = sleep_fn
         self._cfg = RetryConfig.from_settings(self.settings)
         self._stop = threading.Event()
+        bind_conn = db.connect(self.settings.db_path)
+        try:
+            namespace_guard.ensure_namespace_binding(bind_conn, self._namespace)
+        finally:
+            bind_conn.close()
         self._lock = threading.Lock()
         self._active: dict[str, dict[str, Any]] = {}
         self._threads: list[threading.Thread] = []
@@ -334,7 +341,8 @@ class StageWorkerPool:
         conn = self._connect(self.settings.stage_persist_busy_timeout_ms)
         try:
             result = stage_queue.reap_expired(
-                conn, cfg=self._cfg, now=self._now(), rng=self._rng
+                conn, cfg=self._cfg, now=self._now(), rng=self._rng,
+                namespace=self._namespace,
             )
             totals["reaped"] = totals.get("reaped", 0) + int(result.get("requeued", 0)) + int(result.get("failed", 0))
             totals["reaped_requeued"] = totals.get("reaped_requeued", 0) + int(result.get("requeued", 0))
@@ -350,11 +358,13 @@ class StageWorkerPool:
             conn.close()
 
     def _project_generation(self, row: dict[str, Any], totals: dict[str, int]) -> None:
+        if str(row.get("namespace") or "") != self._namespace:
+            return
         conn = db.connect(self.settings.db_path)
         try:
             result = ingest.on_generation_ready(
                 conn,
-                str(row["namespace"]),
+                self._namespace,
                 str(row["article_id"]),
                 str(row["content_hash"]),
                 str(row["hash_version"]),
@@ -377,7 +387,7 @@ class StageWorkerPool:
                                 article_id=str(row["article_id"]),
                                 title=str(row_in["title"] or ""),
                                 body=str(row_in["body"] or ""),
-                                namespace=str(row["namespace"] or "news"),
+                                namespace=self._namespace,
                                 max_candidates=200,
                                 content_hash=str(row_in["content_hash"] or "") or None,
                             )
@@ -397,13 +407,14 @@ class StageWorkerPool:
             rows = conn.execute(
                 "SELECT namespace, article_id, content_hash, hash_version, analysis_version"
                 " FROM analysis_stage_runs"
-                " WHERE status IN ('succeeded','skipped')"
+                " WHERE namespace = ? AND status IN ('succeeded','skipped')"
                 " GROUP BY namespace, article_id, content_hash, hash_version, analysis_version"
                 " HAVING COUNT(DISTINCT CASE WHEN stage IN"
                 " ('normalize','classify','relevance','tags','extract','value')"
                 " AND status IN ('succeeded','skipped')"
                 " AND NOT (status='skipped' AND COALESCE(error_category,'')='superseded')"
-                " THEN stage END) = 6 LIMIT 50"
+                " THEN stage END) = 6 LIMIT 50",
+                (self._namespace,),
             ).fetchall()
         except sqlite3.Error:
             rows = []
@@ -1076,7 +1087,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     db.init_db(settings.db_path)
-    pool = StageWorkerPool(settings, namespace=namespace)
+    try:
+        pool = StageWorkerPool(settings, namespace=namespace)
+    except namespace_guard.NamespaceBindingError as exc:
+        print(json.dumps({"error": exc.reason}, ensure_ascii=False), file=sys.stderr)
+        return 2
     if args.once:
         try:
             result = pool.run_once(max_stages=args.max_stages)

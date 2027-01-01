@@ -21,6 +21,7 @@ from app import (
     db,
     extraction,
     input_budget,
+    namespace_guard,
     relevance,
     stage_queue,
     tagging,
@@ -1341,6 +1342,7 @@ def project_generation(
     Called by tests/WP4 hook after stages reach terminal state. Projection is
     idempotent and refuses to overwrite a newer accepted generation.
     """
+    namespace_guard.assert_bound_namespace(conn, namespace)
     guard = _project_guard(
         conn, namespace, article_id, content_hash, hash_version, analysis_version
     )
@@ -1499,6 +1501,7 @@ def project_generation(
             body_html=input_row["body_html"],
             engine_metadata=engine_metadata or None,
             commit=False,
+            namespace=namespace,
         )
         if category != "project_application":
             try:
@@ -1624,6 +1627,11 @@ def ingest_batch(
         )
     except ValueError as exc:
         raise IngestRequestError(422, str(exc), reason="invalid_namespace") from exc
+    try:
+        namespace_guard.ensure_namespace_binding(conn, ns)
+    except namespace_guard.NamespaceBindingError as exc:
+        status_code = 409 if exc.reason == namespace_guard.REASON_CONFLICT else 503
+        raise IngestRequestError(status_code, str(exc), reason=exc.reason) from exc
     versions = stage_versions(settings)
     analysis_version = analysis_version_for(versions)
     trigger_value = trigger or "ingest"

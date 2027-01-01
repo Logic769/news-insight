@@ -21,7 +21,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from app import analysis_contract, html_sanitize, telemetry
+from app import analysis_contract, html_sanitize, namespace_guard, telemetry
 from app import search as search_mod
 from app.lockfile import job_lease_lock
 from app.tagging import TagDef
@@ -477,6 +477,13 @@ CREATE TABLE IF NOT EXISTS ingest_article_seq_state (
     max_seq_hash_version  TEXT NOT NULL,
     updated_at            TEXT NOT NULL,
     PRIMARY KEY (namespace, article_id)
+);
+
+-- 单库单 namespace 绑定：全局唯一 identity 行，防止同库被多配置/多入口混写。
+CREATE TABLE IF NOT EXISTS analysis_store_identity (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    namespace TEXT NOT NULL,
+    created_at TEXT NOT NULL
 );
 
 -- WP2/WP3 worker 心跳表（WP3 负责写入；readiness 只读判定；最小 DDL 见契约 §6.5）。
@@ -1141,6 +1148,19 @@ def init_db(db_path: Path) -> None:
             _backfill_norms(conn)
             conn.executescript(_POST_MIGRATION_SQL)
             conn.commit()
+            try:
+                namespace_guard.ensure_namespace_binding(
+                    conn, analysis_contract.configured_namespace()
+                )
+            except namespace_guard.NamespaceBindingError as exc:
+                if exc.readonly and exc.reason == namespace_guard.REASON_MISSING:
+                    LOG.error(
+                        "数据库只读且 namespace 尚未绑定（%s）：读服务继续，写操作 fail-closed；"
+                        "请先在可写副本完成迁移。",
+                        exc.reason,
+                    )
+                    return
+                raise
         except sqlite3.OperationalError as exc:
             # init_db 在 lifespan 里，异常冒泡会让整个服务起不来。只读部署是合法形态
             # （库文件只读挂载）：schema 齐全时 DDL 全是空操作，实测
@@ -1153,6 +1173,8 @@ def init_db(db_path: Path) -> None:
             if not is_readonly_error(exc):
                 raise
             missing = _missing_schema(conn)
+            identity_missing = f"表 {namespace_guard.IDENTITY_TABLE}"
+            missing = [item for item in missing if item != identity_missing]
             if missing:
                 LOG.error(
                     "数据库只读且 schema 落后，缺少 %s：无法提供服务。"
@@ -1172,6 +1194,12 @@ def init_db(db_path: Path) -> None:
                 raise RuntimeError(
                     "只读数据库检索归一版本落后，请先以可写方式启动一次完成重建"
                 ) from exc
+            if identity_missing in _missing_schema(conn):
+                LOG.error(
+                    "只读旧库缺少 %s：readiness 将报告 %s，请先在可写副本升级。",
+                    namespace_guard.IDENTITY_TABLE,
+                    namespace_guard.REASON_MISSING,
+                )
             LOG.debug("数据库只读，跳过 schema 初始化：%s", exc)
             return
 
@@ -1441,6 +1469,7 @@ def save_analysis(
     body_html: str | None = None,
     engine_metadata: dict[str, Any] | None = None,
     commit: bool = True,
+    namespace: str | None = None,
 ) -> None:
     """Replace any previous analysis for this article (idempotent re-runs).
 
@@ -1448,6 +1477,9 @@ def save_analysis(
     不能让同一批里已经写好的文章被调用方的下一次 commit 连带回滚。
     commit=False 供批量事务使用，由调用方统一提交。
     """
+    namespace_guard.ensure_namespace_binding(
+        conn, namespace if namespace is not None else analysis_contract.configured_namespace()
+    )
     body_html = html_sanitize.sanitize_body_html(body_html)
     engine_metadata_json = (
         json.dumps(engine_metadata, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -1527,6 +1559,7 @@ def merge_engine_metadata(
     Used by backfill paths so formal engine columns and engine_metadata_json stay
     consistent; other stages/dimensions are preserved.
     """
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     row = conn.execute(
         "SELECT engine_metadata_json FROM analyzed_articles WHERE article_id = ?",
         (article_id,),
@@ -1687,6 +1720,7 @@ def analyzed_categories(conn: sqlite3.Connection) -> dict[str, str]:
 
 
 def record_run_start(conn: sqlite3.Connection, mode: str) -> int:
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     cur = conn.execute("INSERT INTO runs (started_at, mode) VALUES (?,?)", (_now(), mode))
     conn.commit()
     # lastrowid 在 sqlite3 的类型存根里是 int | None；INSERT 成功后必然有值。
@@ -1704,6 +1738,7 @@ def record_run_finish(
     errors: int,
     detail: str = "",
 ) -> None:
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     conn.execute(
         "UPDATE runs SET finished_at=?, scanned=?, analyzed=?, skipped=?, errors=?, detail=? WHERE id=?",
         (_now(), scanned, analyzed, skipped, errors, detail[:2000], run_id),
@@ -1715,6 +1750,7 @@ def record_run_finish(
 def create_analysis_job(
     conn: sqlite3.Connection, *, job_id: str, payload: dict[str, Any], commit: bool = True
 ) -> None:
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     conn.execute(
         "INSERT INTO analysis_jobs (id, status, payload, created_at) VALUES (?,?,?,?)",
         (job_id, "queued", json.dumps(payload, ensure_ascii=False, sort_keys=True), _now()),
@@ -2127,6 +2163,7 @@ def create_analysis_run(
     commit: bool = True,
 ) -> int:
     """Insert an analysis_runs ledger row and return its integer id."""
+    namespace_guard.ensure_namespace_binding(conn, namespace)
     created = now or _now_utc()
     uid = run_uid or uuid.uuid4().hex
     cur = conn.execute(
@@ -2751,6 +2788,7 @@ def save_checklist(
     commit: bool = True,
 ) -> None:
     """Insert or replace one article's checklist (idempotent re-runs)."""
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     if not commit and not conn.in_transaction:
         conn.execute("BEGIN")
     conn.execute("SAVEPOINT save_checklist")
@@ -2777,6 +2815,7 @@ def save_checklist(
 
 def delete_checklist(conn: sqlite3.Connection, article_id: str, *, commit: bool = True) -> None:
     """Drop a stale checklist when a re-analysis no longer triggers the schema."""
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     if not commit and not conn.in_transaction:
         conn.execute("BEGIN")
     conn.execute("SAVEPOINT delete_checklist")
@@ -2941,6 +2980,7 @@ def create_notification(
 
     返回 True 表示这次真的插入了新通知。调用方在批量事务里传 commit=False。
     """
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     cur = conn.execute(
         "INSERT INTO notifications (article_id, kind, title, message, created_at)"
         " VALUES (?, ?, ?, ?, ?)"
@@ -3335,6 +3375,8 @@ def prune_old_data(
     the article row. All deletes share one transaction; a failure leaves nothing
     half-deleted. VACUUM is a separate step because it cannot run in a transaction.
     """
+    if not dry_run:
+        namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     cutoff = _retention_cutoff(retention_days)
     shadow_retention = (
         retention_days if shadow_retention_days is None else max(1, int(shadow_retention_days))
@@ -3862,6 +3904,7 @@ def set_body(conn: sqlite3.Connection, *, article_id: str, body: str, commit: bo
     count to the user -- counting a no-op as filled would make progress look better
     than it is.
     """
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     cur = conn.execute(
         "UPDATE analyzed_articles SET body = ?, body_norm = ?"
         " WHERE article_id = ? AND (body IS NULL OR body = '')",
@@ -3883,6 +3926,7 @@ def set_industry(
     commit: bool = True,
 ) -> bool:
     """Write only the industry columns, never overwriting an existing industry."""
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     cur = conn.execute(
         "UPDATE analyzed_articles SET industry = ?, industry_confidence = ?, industry_engine = ?"
         " WHERE article_id = ? AND (industry IS NULL OR industry = '')",
@@ -3904,6 +3948,7 @@ def set_relevance(
     commit: bool = True,
 ) -> bool:
     """Write only the semantic relevance columns, never overwriting an existing score."""
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     cur = conn.execute(
         "UPDATE analyzed_articles SET relevance_score = ?, relevance_engine = ?, relevance_reason = ?"
         " WHERE article_id = ? AND relevance_score IS NULL",
@@ -3931,6 +3976,7 @@ def save_value_score(
     版本表是详情/审计/未来重校准的来源；主表 value_* 仅是当前激活版本的热读缓存，
     两处更新在同一 SAVEPOINT 内完成。旧 relevance_* 列完全不动（用于 legacy 回滚与推荐）。
     """
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     version = str(score_version or result.get("score_version") or VALUE_SCORE_VERSION)
     exists = conn.execute(
         "SELECT 1 FROM analyzed_articles WHERE article_id = ?", (article_id,)
@@ -4068,6 +4114,7 @@ def set_body_html(
     conn: sqlite3.Connection, *, article_id: str, body_html: str, commit: bool = True
 ) -> bool:
     """Write only the body_html column, with the same no-overwrite guard as set_body."""
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     body_html = html_sanitize.sanitize_body_html(body_html) or ""
     if not body_html.strip():
         # Upstream HTML that sanitizes to nothing is not a usable backfill:
@@ -4337,6 +4384,7 @@ def save_embedding(
     is keyed by content signature + model + preprocessing version, not just
     text_hash.  Existing callers keep the old keyword arguments.
     """
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     conn.execute(
         "INSERT INTO article_embeddings (article_id, model, dim, vector, text_hash,"
         " content_hash, hash_version, preprocess_version, created_at)"
@@ -4568,6 +4616,7 @@ def record_embedding_failure(
     This closes the concurrent compensation race where a slower failing worker
     could otherwise recreate a stale retryable row after another worker succeeded.
     """
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     stamp = now or _now_utc()
     existing = conn.execute(
         "SELECT attempts, content_hash, hash_version FROM embedding_backfill_state"
@@ -4636,6 +4685,7 @@ def record_embedding_failure(
 def clear_embedding_state(
     conn: sqlite3.Connection, article_ids: Sequence[str], *, commit: bool = False
 ) -> None:
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     ids = [str(aid) for aid in article_ids]
     for start in range(0, len(ids), 500):
         chunk = ids[start : start + 500]

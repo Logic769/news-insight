@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
 
-from app import analysis_contract, db, ingest, stage_queue
+from app import analysis_contract, db, ingest, namespace_guard, stage_queue
 from app.settings import load_settings
 
 SAMPLE_LIMIT = 20
@@ -670,6 +670,10 @@ def apply_repairs(
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     selected = repairs[: max(0, int(max_enqueue))]
+    try:
+        namespace_guard.ensure_namespace_binding(conn, namespace)
+    except namespace_guard.NamespaceBindingError as exc:
+        raise ReconcileError(str(exc)) from exc
     skipped_limit = len(repairs) - len(selected)
     if not selected:
         return {
@@ -860,6 +864,13 @@ def compensate_stages(
     try:
         ns = analysis_contract.validate_namespace(namespace)
     except ValueError as exc:
+        raise ReconcileError(str(exc)) from exc
+    try:
+        if apply:
+            namespace_guard.ensure_namespace_binding(conn, ns)
+        else:
+            namespace_guard.assert_bound_namespace(conn, ns)
+    except namespace_guard.NamespaceBindingError as exc:
         raise ReconcileError(str(exc)) from exc
     aids = [str(x).strip() for x in (article_ids or []) if str(x).strip()]
     eids = [str(x).strip() for x in (event_ids or []) if str(x).strip()]
@@ -1215,6 +1226,13 @@ def run_reconcile(
         else:
             conn = _ro_connect(insight_path)
         _require_insight_schema(conn)
+        try:
+            if apply:
+                namespace_guard.ensure_namespace_binding(conn, ns)
+            else:
+                namespace_guard.assert_bound_namespace(conn, ns)
+        except namespace_guard.NamespaceBindingError as exc:
+            raise ReconcileError(str(exc)) from exc
         plan = build_plan(
             conn,
             settings,

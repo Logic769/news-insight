@@ -630,31 +630,34 @@ def test_tseq_10_source_and_namespace_isolation(tmp_path: Path) -> None:
         assert rm["results"][0]["status"] == "rejected"
         assert rm["results"][0]["reason"] == "source_mismatch"
 
-        # namespace 隔离：同一 article_id、同一 seq 在一个 namespace 冲突不影响另一个。
+        # 单库单 namespace：绑定 news 后，其他 namespace 必须在入队前被拒绝。
+        before_events = conn.execute("SELECT COUNT(*) FROM ingest_events").fetchone()[0]
+        before_stages = conn.execute("SELECT COUNT(*) FROM analysis_stage_runs").fetchone()[0]
+        before_seq = conn.execute(
+            "SELECT COUNT(*) FROM ingest_article_seq_state"
+        ).fetchone()[0]
         ns_aid = "c" * 32
         ns_a_content = _article(ns_aid, content="NS-A-one", raw_content="NS-A-one")
         ns_b_content = _article(ns_aid, content="NS-B-one", raw_content="NS-B-one")
         ev_ns_a = _event(ns_a_content, event_id="e-ns-a-1", namespace="ns-a", seq=1)
         ev_ns_b = _event(ns_b_content, event_id="e-ns-b-1", namespace="ns-b", seq=1)
-        rna = ingest.ingest_batch(conn, settings, _batch(ev_ns_a), namespace="ns-a")
-        rnb = ingest.ingest_batch(conn, settings, _batch(ev_ns_b), namespace="ns-b")
-        assert rna["results"][0]["status"] == "accepted"
-        assert rnb["results"][0]["status"] == "accepted"
-        assert _state(conn, "ns-a", ns_aid)["max_accepted_seq"] == 1
-        assert _state(conn, "ns-b", ns_aid)["max_accepted_seq"] == 1
-        assert _state(conn, "news", ns_aid) is None
-
-        # ns-a 中同 seq 不同内容 -> conflict；ns-b 水位不受影响。
-        conflict = _event(
-            _article(ns_aid, content="NS-A-two", raw_content="NS-A-two"),
-            event_id="e-ns-a-2", namespace="ns-a", seq=1,
-        )
-        rc = ingest.ingest_batch(conn, settings, _batch(conflict), namespace="ns-a")
-        assert rc["results"][0]["status"] == "conflict"
-        assert rc["results"][0]["reason"] == "outbox_seq_content_conflict"
-        state_b = _state(conn, "ns-b", ns_aid)
-        assert state_b["max_accepted_seq"] == 1
-        assert state_b["max_seq_content_hash"] == ev_ns_b["content_hash"]
+        for candidate, ns in ((ev_ns_a, "ns-a"), (ev_ns_b, "ns-b")):
+            with pytest.raises(ingest.IngestRequestError) as exc:
+                ingest.ingest_batch(conn, settings, _batch(candidate), namespace=ns)
+            assert exc.value.reason == "namespace_binding_conflict"
+        assert conn.execute("SELECT COUNT(*) FROM ingest_events").fetchone()[0] == before_events
+        assert conn.execute(
+            "SELECT COUNT(*) FROM analysis_stage_runs"
+        ).fetchone()[0] == before_stages
+        assert conn.execute(
+            "SELECT COUNT(*) FROM ingest_article_seq_state"
+        ).fetchone()[0] == before_seq
+        assert _state(conn, "ns-a", ns_aid) is None
+        assert _state(conn, "ns-b", ns_aid) is None
+        bound = conn.execute(
+            "SELECT namespace FROM analysis_store_identity WHERE singleton=1"
+        ).fetchone()
+        assert bound[0] == "news"
     finally:
         conn.close()
 
@@ -1289,12 +1292,14 @@ def test_s1_event_id_replay_validates_payload_before_replay_shortcut(
             assert state["max_seq_content_hash"] == ev["content_hash"]
 
         cross_ns = _event(art, event_id="e-s1", namespace="other", seq=1)
-        res_cross = ingest.ingest_batch(
-            conn, settings, _batch(cross_ns), namespace="other"
-        )
-        assert res_cross["results"][0]["status"] == "conflict"
-        assert res_cross["results"][0]["reason"] == "event_id_payload_conflict"
+        with pytest.raises(ingest.IngestRequestError) as exc:
+            ingest.ingest_batch(conn, settings, _batch(cross_ns), namespace="other")
+        assert exc.value.reason == "namespace_binding_conflict"
         assert dict(_event_row(conn, "e-s1")) == row_before
+        assert conn.execute("SELECT COUNT(*) FROM ingest_events").fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM analysis_stage_runs WHERE article_id=?", (aid,)
+        ).fetchone()[0] == stage_count
     finally:
         conn.close()
 

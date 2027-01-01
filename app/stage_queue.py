@@ -17,7 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from app import analysis_contract
+from app import analysis_contract, namespace_guard
 
 LOG = logging.getLogger("news_insight.stage_queue")
 
@@ -733,6 +733,7 @@ def claim_stages(
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> list[dict[str, Any]]:
     """Atomically claim up to `limit` dependency-ready queued/retryable stages."""
+    namespace_guard.assert_bound_namespace(conn, namespace)
     batch = max(1, min(int(limit), 100))
     attempt = 0
     while True:
@@ -950,6 +951,7 @@ def _check_lease(conn: sqlite3.Connection, handle: LeaseHandle, worker_id: str) 
     row = conn.execute("SELECT * FROM analysis_stage_runs WHERE stage_key = ?", (handle.stage_key,)).fetchone()
     if row is None:
         return None
+    namespace_guard.assert_bound_namespace(conn, str(row["namespace"] or ""))
     if str(row["status"]) != "running":
         return None
     if str(row["lease_owner"] or "") != worker_id:
@@ -1355,8 +1357,11 @@ def reap_expired(
     cfg: RetryConfig,
     now: dt.datetime | None = None,
     rng: Any = None,
+    namespace: str | None = None,
 ) -> dict[str, int]:
     """Recover running stages whose lease expired; never touches succeeded/skipped/results."""
+    if namespace is not None:
+        namespace_guard.assert_bound_namespace(conn, namespace)
     current = _utc(now)
     now_iso = _iso(current)
     requeued = 0
@@ -1364,11 +1369,15 @@ def reap_expired(
     refreshed: set[int] = set()
     _begin(conn)
     try:
-        expired = conn.execute(
+        expired_sql = (
             "SELECT * FROM analysis_stage_runs WHERE status='running'"
-            " AND (lease_until IS NULL OR lease_until < ?)",
-            (now_iso,),
-        ).fetchall()
+            " AND (lease_until IS NULL OR lease_until < ?)"
+        )
+        expired_args: tuple[Any, ...] = (now_iso,)
+        if namespace is not None:
+            expired_sql += " AND namespace=?"
+            expired_args = (now_iso, namespace)
+        expired = conn.execute(expired_sql, expired_args).fetchall()
         for row in expired:
             new_retry = int(row["retry_count"] or 0) + 1
             if new_retry >= cfg.max_attempts:
@@ -1394,24 +1403,45 @@ def reap_expired(
             if row["analysis_run_id"] is not None:
                 refreshed.add(int(row["analysis_run_id"]))
         # Runs with an expired lease but no stages are aborted; runs with stages are aggregated.
-        stuck_runs = conn.execute(
-            "SELECT id FROM analysis_runs WHERE status='running' AND lease_until IS NOT NULL AND lease_until < ?",
-            (now_iso,),
-        ).fetchall()
+        stuck_sql = (
+            "SELECT id FROM analysis_runs WHERE status='running'"
+            " AND lease_until IS NOT NULL AND lease_until < ?"
+        )
+        stuck_args: tuple[Any, ...] = (now_iso,)
+        if namespace is not None:
+            stuck_sql += " AND namespace=?"
+            stuck_args = (now_iso, namespace)
+        stuck_runs = conn.execute(stuck_sql, stuck_args).fetchall()
         for r in stuck_runs:
             refreshed.add(int(r["id"]))
-        active_runs = conn.execute(
+        active_sql = (
             "SELECT DISTINCT analysis_run_id FROM analysis_stage_runs"
-            " WHERE analysis_run_id IS NOT NULL AND status IN ('queued','running','retryable') LIMIT 200"
-        ).fetchall()
+            " WHERE analysis_run_id IS NOT NULL"
+            " AND status IN ('queued','running','retryable')"
+        )
+        active_args: tuple[Any, ...] = ()
+        if namespace is not None:
+            active_sql += " AND namespace=?"
+            active_args = (namespace,)
+        active_sql += " LIMIT 200"
+        active_runs = conn.execute(active_sql, active_args).fetchall()
         for r in active_runs:
             refreshed.add(int(r[0]))
-        orphan_runs = conn.execute(
+        orphan_sql = (
             "SELECT r.id, r.job_id FROM analysis_runs r WHERE r.status IN ('queued','running')"
             " AND NOT EXISTS (SELECT 1 FROM analysis_stage_runs s"
-            "   WHERE s.analysis_run_id = r.id AND s.status IN ('queued','running','retryable'))"
-            " ORDER BY r.id LIMIT 200"
-        ).fetchall()
+            "   WHERE s.analysis_run_id = r.id AND s.status IN ('queued','running','retryable')"
+        )
+        orphan_args: tuple[Any, ...] = ()
+        if namespace is not None:
+            orphan_sql += " AND s.namespace=?"
+            orphan_args = (namespace,)
+        orphan_sql += ")"
+        if namespace is not None:
+            orphan_sql += " AND r.namespace=?"
+            orphan_args = (*orphan_args, namespace)
+        orphan_sql += " ORDER BY r.id LIMIT 200"
+        orphan_runs = conn.execute(orphan_sql, orphan_args).fetchall()
         zero_stage_runs: list[sqlite3.Row] = []
         for r in orphan_runs:
             has_any = conn.execute(

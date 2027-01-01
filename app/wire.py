@@ -43,6 +43,7 @@ _CODE_BY_NAME = {
     "checklist_not_applicable": 40902,
     "job_not_resumable": 40903,
     "idempotency_key_conflict": 40904,
+    "namespace_binding_conflict": 40905,
     "payload_too_large": 41301,
     "validation_error": 42201,
     "unsupported_hash_version": 42202,
@@ -55,6 +56,7 @@ _CODE_BY_NAME = {
     "db_busy": 50301,
     "db_readonly": 50301,
     "service_unavailable": 50301,
+    "namespace_binding_missing": 50302,
     "gateway_timeout": 50401,
 }
 
@@ -121,6 +123,8 @@ _NON_RETRYABLE_MACHINES = {
     "checklist_not_applicable",
     "job_not_resumable",
     "idempotency_key_conflict",
+    "namespace_binding_conflict",
+    "namespace_binding_missing",
     "payload_too_large",
     "db_readonly",
 }
