@@ -138,6 +138,10 @@ LLM_API_KEY=ollama
 | `NEWS_DETAIL_CONCURRENCY` | 16 | 从上游补正文的并发请求数（1–64） |
 | `LLM_MAX_CONCURRENCY` | 100 | 供应商侧同时请求上限（1–200）；超过时本地排队，用于避免瞬时打爆网关 |
 | `LLM_KILL_SWITCH` | 0 | `1` 时关闭全部 LLM 请求，各阶段显式降级为规则/确定性路径 |
+| `LLM_KILL_SWITCH_{CLASSIFY,RELEVANCE,TAGS,EXTRACT,VALUE}` | 0 | 单阶段 LLM kill switch（与全局 `LLM_KILL_SWITCH` 取或）：`1` 只阻止该阶段新的 LLM 调用并走规则/确定性降级，仍写入真实 engine/fallback_reason，不伪装成 LLM 成功；未知阶段只受全局开关控制 |
+| `LLM_ROUTE_{CLASSIFY,RELEVANCE,TAGS,EXTRACT,VALUE}` | 空 | 阶段路由计划别名：仅当显式设置时优先于对应主变量（`CLASSIFY_ENGINE_MODE`/`RELEVANCE_ENGINE_MODE`/`TAGS_ENGINE_MODE`/`EXTRACTION_ENGINE_MODE`/`VALUE_ENGINE_MODE`，主变量默认 `legacy`）；classify/relevance/tags/value 可选 `legacy`/`shadow`/`rules`，extract 可选 `legacy`/`shadow`/`hybrid`；别名留空回退主变量，非法值告警并回退 `legacy`（不会隐式升级到 rules/shadow/hybrid） |
+| `LLM_RETRY_AFTER_MAX_SECONDS` | 30 | 429 `Retry-After` 允许的最大等待秒数（1–86400）；超过上限不再提前重试，按当前失败结束并保留 `retry_after`；非数值/越界回退 30 |
+| `LLM_PROVIDER` | 空 | 成本账本 provider 标签；留空时由 `LLM_BASE_URL` 的 host 派生（不存完整 URL/路径/密钥）。显式值需为 1–64 位小写 `[a-z0-9][a-z0-9._-]*` 且非 `sk-`/`token`/`secret` 等敏感形态，非法值告警并回退 host |
 | `LLM_PRICING_FILE` / `LLM_PRICE_*_PER_MTOK` | 空 / 0 | 版本化价格表路径与环境变量单价（每百万 token）；无有效版本/模型价格时不计算 cost |
 | `LLM_BUDGET_{GLOBAL,DAILY,JOB}_{SOFT,HARD}` | 0 | 全局/UTC 日/单 job 预算阈值（0=关闭）；soft 仅告警，hard 阻止新请求 |
 | `LLM_BUDGET_{GLOBAL,DAILY,JOB}_MAX_ATTEMPTS` | 0 | 不依赖价格的物理 attempt 硬上限（0=关闭） |
@@ -407,8 +411,9 @@ curl -H "X-API-Key: $KEY" "http://localhost:8020/v1/search?q=专精特新&mode=k
 - **文号/数字类查询自动 hybrid**：`mode=semantic` 下含数字（如 `2026年度`、`第848号`、`GB/T 19001`）、文号标记（`〔〕号函`）或常见文号前缀词（国科发/财教/工信部…）的查询，自动走「关键词候选 ∪ 语义候选 → 重排」，响应 `mode:"hybrid"`；自然语言查询仍为 `mode:"semantic"`。`mode=hybrid` 可显式强制。
 - 顶层新增 `mode` 与 `semantic: {embedding_model, reranked, rerank_model, candidates}`（hybrid 另有 `keyword_candidates`）；回退 keyword 时带 `semantic.fallback_reason`。
 - `item.relevance` 保留旧 6 键，另加 `semantic_score`（cosine 夹到 0–1）与 `rerank_score`（无重排为 null）；`score` = rerank 分（有重排）或 `semantic_score`。
-- `total` = 通过 `RERANK_MIN_SCORE` 阈值的篇数（每类 top-K 候选内，K = `min(per_category, RERANK_MAX_PER_CATEGORY)`）；`truncated` 表示有类别的候选被 K 截断。
+- 默认每类 top-K 候选数 K = `min(per_category, RERANK_MAX_PER_CATEGORY)`（可用 `SEARCH_CANDIDATE_K` / `SEARCH_RERANK_K` 分别显式设置每类 cosine 候选池与重排上限）；`total` 为通过 `RERANK_MIN_SCORE` 阈值的篇数；`truncated`/`semantic_candidates_truncated` 按召回池与评分池实际移除的候选计算（不是直接等于重排名额；关键词命中即使未获重排名额也会保留并走非重排评分）。
 - runtime 不可用 / 没有向量（未回填）/ 抛错 → 自动回退关键词路径，`mode:"keyword"`；`RERANK_ENABLED=0` 或重排失败 → 用 cosine 分，`reranked:false`。
+- **重排超时降级**：`RERANK_TIMEOUT_SECONDS` 默认 `2.0` 秒（范围 `0.01`–`60`，非法/越界回退 `2.0`），是重排锁等待 + 推理的总预算；超时/忙碌/出错/分数个数不匹配时响应 `reranked:false`、`semantic.rerank_fallback_reason` 为 `rerank_timeout`/`rerank_busy`/`rerank_error`/`rerank_score_mismatch`，按 pre-rerank 稳定 cosine 序降级且不会因 `RERANK_MIN_SCORE` 返回空集；hybrid 模式需要可用重排，不可用时按语义不可用回退关键词路径。上线真实模型前请验证 p95 明显低于该预算，监控 `rerank_fallback_reason`。
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
@@ -422,11 +427,23 @@ curl -H "X-API-Key: $KEY" "http://localhost:8020/v1/search?q=专精特新&mode=k
 | `LOCAL_MODEL_CACHE` | `/app/models` | 模型缓存（镜像内置） |
 | `LOCAL_MODEL_THREADS` | `4` | ONNX 线程数 |
 | `EMBED_MAX_CHARS` | `500` | 嵌入正文截断 |
+| `SEARCH_CANDIDATE_K` | `0` | 每类 cosine 候选池上限（0–500）；`0`/未设置/非法回退 legacy `min(per_category, RERANK_MAX_PER_CATEGORY)`。只调大它不会放大重排预算；无别名 |
+| `SEARCH_RERANK_K` | `0` | 每类送入重排的候选上限（0–500）；`0`/未设置/非法沿用 legacy 上限并 clamp 到候选池；显式设置后作为每类重排硬上限并覆盖 hybrid/关键词合并池，未获重排名额的关键词命中仍保留走非重排评分；无别名 |
 | `RERANK_MAX_PER_CATEGORY` | `3` | 每类送重排候选上限 K |
 | `RERANK_DOC_CHARS` | `300` | 重排文档正文截断 |
 | `RERANK_MIN_SCORE` | `0.2` | 最终分阈值 |
 | `RERANK_ENABLED` | `1` | `0` 关闭重排 |
+| `RERANK_TIMEOUT_SECONDS` | `2.0` | 重排锁等待+推理总超时秒数（0.01–60，非法/越界回退 2.0）；超时/失败按 pre-rerank cosine 序降级并记录 `semantic.rerank_fallback_reason`（见上） |
 | `HYBRID_KEYWORD_TOP` | `10` | hybrid 关键词侧并入的全局 top-N 候选上限 |
+
+> **旧工作树的模型清单行尾**：`.gitattributes` 对 `MODEL_MANIFEST.json`（以及 `requirements.lock`、`docs/supply-chain/**`）设为 `-text`，防止后续检出做行尾转换；但若工作树在该规则生效前检出（如 `core.autocrlf=true`），文件可能仍是 CRLF，供应链校验会按精确字节 fail-closed。请先备份本地改动，再从当前提交仅刷新清单（或直接改用干净工作树验证），不要在校验器里剥离 CRLF：
+>
+> ```bash
+> cp MODEL_MANIFEST.json ../MODEL_MANIFEST.json.local   # 备份本地改动
+> git restore --source=HEAD --worktree -- MODEL_MANIFEST.json
+> python tools/check_supply_chain.py
+> # 或：git worktree add ../news-insight-clean HEAD && python tools/check_supply_chain.py --root ../news-insight-clean
+> ```
 
 ```bash
 # 回填向量（V3 数据快照已带全量向量，一般无需再跑）

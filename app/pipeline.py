@@ -115,16 +115,28 @@ class _LegacyStageCache:
         for conn in conns:
             try:
                 conn.close()
-            except Exception:
-                pass
+            except sqlite3.Error:
+                LOG.debug("legacy stage_cache 连接关闭失败", exc_info=False)
 
     def _conn(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
         if conn is None:
-            conn = db.connect(
-                self.settings.db_path,
-                busy_timeout_ms=int(getattr(self.settings, "stage_persist_busy_timeout_ms", 5000) or 5000),
+            # Read-only worker connections are closed by the batch's main
+            # thread after the executor has fully shut down.  Open them with
+            # check_same_thread=False so close() actually releases the handle
+            # instead of raising ProgrammingError and waiting for GC.
+            conn = sqlite3.connect(
+                str(self.settings.db_path),
+                timeout=30.0,
+                check_same_thread=False,
             )
+            conn.row_factory = sqlite3.Row
+            busy_ms = int(getattr(self.settings, "stage_persist_busy_timeout_ms", 5000) or 5000)
+            conn.execute(f"PRAGMA busy_timeout={busy_ms}")
+            try:
+                conn.execute("PRAGMA mmap_size=268435456")
+            except sqlite3.Error:
+                pass
             try:
                 conn.execute("PRAGMA query_only=ON")
             except sqlite3.Error:

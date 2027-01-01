@@ -73,7 +73,13 @@ def _submit_and_wait(client, monkeypatch, payload=None, headers=None):
     def _ready():
         body = client.get(f"/v1/jobs/{job_id}/stages", headers=headers or {}).json()
         stages = body.get("data")
-        return stages if isinstance(stages, list) and len(stages) == len(ingest.ALL_STAGES) else None
+        if not (isinstance(stages, list) and len(stages) == len(ingest.ALL_STAGES)):
+            return None
+        job_body = client.get(f"/v1/jobs/{job_id}", headers=headers or {}).json()
+        job = job_body.get("data") if isinstance(job_body, dict) else None
+        if not isinstance(job, dict) or job.get("enqueue_complete") != 1:
+            return None
+        return stages
     _wait(_ready)
     return job_id, response
 

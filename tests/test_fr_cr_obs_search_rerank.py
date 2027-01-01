@@ -195,3 +195,65 @@ def test_keyword_hit_in_semantic_tail_gets_rerank_slot_and_is_retained(env):
     assert a_item["relevance"]["rerank_score"] is None
     assert a_item["relevance"]["semantic_score"] == pytest.approx(0.95, abs=1e-4)
     assert a_item["relevance"]["score"] == pytest.approx(0.95, abs=1e-4)
+
+
+def test_keyword_complement_does_not_change_existing_vector_scoring(env):
+    """Round-2 CR 5115544925: presence of a missing-embedding article must not
+    change existing vector candidates' non-rerank cosine score or threshold."""
+    _, conn = env
+    _add(conn, "v_high", vector=_unit(0.5), title="补贴政策", body="补贴正文内容")
+    _add(conn, "v_low", vector=_unit(0.1), title="补贴通知", body="补贴通知正文")
+    baseline = _run(conn, FakeRuntime(), raw_query="补贴", per_category=20, rerank_enabled=False)
+    base_items = _items(baseline)
+    assert [i["article_id"] for i in base_items] == ["v_high"]
+    base_score = base_items[0]["relevance"]["score"]
+    assert base_score == pytest.approx(0.5, abs=1e-4)
+    assert baseline["total"] == 1
+
+    # The unrelated no-embedding article activates the keyword-complement branch
+    # (coverage missing > 0) without adding any keyword-matched result.
+    _add(conn, "missing_unrelated", embed=False, title="体育新闻", body="体育赛事报道")
+    after = _run(conn, FakeRuntime(), raw_query="补贴", per_category=20, rerank_enabled=False)
+    after_items = _items(after)
+    assert [i["article_id"] for i in after_items] == ["v_high"]
+    assert after_items[0]["relevance"]["score"] == pytest.approx(base_score, abs=1e-6)
+    assert after_items[0]["relevance"]["semantic_score"] == pytest.approx(0.5, abs=1e-4)
+    assert after["total"] == 1
+    assert after["semantic"]["keyword_complement_candidates"] == 0
+
+
+def test_truncation_flags_reflect_actual_removals_not_rerank_slots(env):
+    """Round-2 CR 5115544929: k_rerank only bounds the rerank call pool; when
+    keyword hits keep every recall candidate in scoring_pool nothing was removed."""
+    _, conn = env
+    _add(conn, "kw_hi", vector=_unit(0.95), title="第848号 通知一", body="第848号 内容一")
+    _add(conn, "kw_lo", vector=_unit(0.85), title="第848号 通知二", body="第848号 内容二")
+    rt = FakeRuntime(rerank_scores=[0.9])
+    out = _run(
+        conn, rt, raw_query="第848号", hybrid=True, rerank_enabled=True,
+        candidate_k=2, rerank_k=1, keyword_top=10, per_category=20,
+    )
+    assert {i["article_id"] for i in _items(out)} == {"kw_hi", "kw_lo"}
+    assert out["semantic"]["rerank_candidates"] == 1
+    assert len(rt.rerank_docs[0]) == 1
+    assert out["truncated"] is False
+    assert out["semantic_candidates_truncated"] is False
+    assert out["semantic"]["candidates_truncated"] is False
+
+
+def test_truncation_flags_still_report_removed_semantic_candidates(env):
+    """Actual scoring-pool removals (pure semantic candidates beyond the rerank
+    budget) must still report truncated/semantic_candidates_truncated."""
+    _, conn = env
+    for i, cos in enumerate((0.95, 0.85, 0.75)):
+        _add(conn, f"s{i}", vector=_unit(cos), title=f"企业政策{i}", body=f"政策正文{i}"),
+    rt = FakeRuntime(rerank_scores=[0.9])
+    out = _run(
+        conn, rt, raw_query="补贴", per_category=20, rerank_enabled=True,
+        candidate_k=3, rerank_k=1,
+    )
+    assert [i["article_id"] for i in _items(out)] == ["s0"]
+    assert out["semantic"]["rerank_candidates"] == 1
+    assert out["truncated"] is True
+    assert out["semantic_candidates_truncated"] is True
+    assert out["semantic"]["candidates_truncated"] is True

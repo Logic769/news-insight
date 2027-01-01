@@ -782,9 +782,10 @@ def search_semantic(
                 it["article_id"],
             )
         )
-        # Keep keyword provenance for articles already recalled by the semantic
-        # side: exact keyword matches must remain eligible for a rerank slot even
-        # when their cosine rank falls outside the rerank budget.
+        # Keep keyword provenance for rerank-budget allocation only: exact
+        # keyword matches must remain eligible for a rerank slot even when their
+        # cosine rank falls outside the rerank budget. This marker never changes
+        # a vector candidate's non-rerank score or threshold.
         for it in kw_items:
             existing = selected_by_id.get(str(it["article_id"]))
             if existing is not None and not existing.get("_keyword_hit"):
@@ -853,6 +854,8 @@ def search_semantic(
                 it["article_id"],
             )
         )
+        # Provenance marker for the rerank budget only; non-rerank scoring below
+        # still uses pure cosine for existing vector candidates regardless.
         for it in kw_items:
             existing = selected_by_id.get(str(it["article_id"]))
             if existing is not None and not existing.get("_keyword_hit"):
@@ -1010,9 +1013,25 @@ def search_semantic(
     if hybrid and selected and not reranked:
         raise SemanticSearchUnavailable("hybrid 模式需要可用的重排模型")
 
-    effective_cap = k_rerank if reranked else k_candidate
-    semantic_truncated = any(count > effective_cap for count in counts.values())
-    if semantic_truncated:
+    # Truncation is based on candidates actually removed, not on the rerank
+    # slot count: k_rerank only bounds the rerank call pool, while keyword hits
+    # (and semantic candidates within budget) can still enter scoring_pool.
+    semantic_selected_counts: dict[str, int] = {}
+    for x in semantic_selected:
+        cat = str(x.get("category") or "")
+        semantic_selected_counts[cat] = semantic_selected_counts.get(cat, 0) + 1
+    recall_removed_semantic = any(
+        int(count) > semantic_selected_counts.get(str(cat), 0)
+        for cat, count in counts.items()
+    )
+    semantic_selected_ids = {id(x) for x in semantic_selected}
+    scoring_pool_ids = {id(x) for x in scoring_pool}
+    dropped_from_scoring = [x for x in selected if id(x) not in scoring_pool_ids]
+    semantic_scoring_removed = any(
+        id(x) in semantic_selected_ids for x in dropped_from_scoring
+    )
+    semantic_truncated = bool(recall_removed_semantic or semantic_scoring_removed)
+    if semantic_truncated or dropped_from_scoring:
         truncated = True
 
     passed: list[dict[str, Any]] = []
@@ -1027,18 +1046,20 @@ def search_semantic(
         else:
             rerank_score = None
             if semantic_score is not None:
+                # Existing vector candidates always keep the pure cosine score
+                # and threshold, even when also matched by keyword/complement.
                 final_score = semantic_score
-                if x.get("_keyword_hit"):
-                    final_score = max(
-                        final_score, _clip01(float(x.get("_keyword_score") or 0.0))
-                    )
             elif retrieval in ("keyword", "keyword_complement"):
                 final_score = _clip01(float(x.get("_keyword_score") or 0.0))
             else:
                 final_score = 0.0
-        if x.get("_keyword_hit") and not has_rerank:
-            # 关键词命中（含无向量补集及未获重排名额的关键词命中）继续走非重排
-            # 评分路径，不因向量阈值被删除；>0 已由关键词路径命中。
+        keyword_only = (
+            retrieval in ("keyword", "keyword_complement")
+            and x.get("_cosine") is None
+        )
+        if keyword_only and not has_rerank:
+            # 无向量关键词候选（补集/未获重排名额）走非重排关键词评分路径，
+            # 不因向量阈值被删除；>0 已由关键词路径命中。
             if final_score <= 0:
                 continue
         elif final_score < rerank_min_score:

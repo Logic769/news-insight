@@ -977,8 +977,13 @@ def _stage_generation_is_stale(conn: sqlite3.Connection, row: Any) -> bool:
     if latest is not None:
         lch = str(latest["content_hash"] or "")
         lhv = str(latest["hash_version"] or "")
-        if (lch and lch != content_hash) or (lhv and lhv != hash_version):
-            return True
+        if lch or lhv:
+            # Valid event is authoritative even while analyzed_articles still
+            # holds the previous generation (analysis_state=refreshing).
+            return bool(
+                (lch and lch != content_hash) or (lhv and lhv != hash_version)
+            )
+    # Fallback projection only when no active ingest event exists.
     try:
         analyzed = conn.execute(
             "SELECT content_hash, hash_version FROM analyzed_articles WHERE article_id=?",

@@ -1,4 +1,16 @@
-# Files hashed by supply-chain SBOM must keep exact LF bytes on all platforms
+# Files hashed by supply-chain SBOM must keep exact LF bytes on all platforms.
+# The "-text" attribute prevents future checkouts from applying autocrlf, but an
+# existing worktree that checked these files out BEFORE this attribute existed
+# (e.g. core.autocrlf=true) can still hold CRLF bytes and fail the exact
+# sha256/size supply-chain checks. Refresh only the manifest from the current
+# commit after saving local edits (do not normalize line endings in the checker):
+#   cp MODEL_MANIFEST.json ../MODEL_MANIFEST.json.local   # keep local edits first
+#   git restore --source=HEAD --worktree -- MODEL_MANIFEST.json
+#   # ...reapply any local edits preserving LF bytes...
+# Alternatively validate in a clean worktree created from this commit:
+#   git worktree add ../news-insight-clean HEAD
+#   python tools/check_supply_chain.py --root ../news-insight-clean
+# The checker must keep exact-byte hashing; never strip CRLF at verification time.
 requirements.lock -text
 MODEL_MANIFEST.json -text
 docs/supply-chain/** -text

@@ -706,6 +706,22 @@ def apply_repairs(
     }
 
 
+def _latest_active_event(
+    conn: sqlite3.Connection, namespace: str, article_id: str
+) -> sqlite3.Row | None:
+    """Latest valid generation event (the source of truth for generation)."""
+    try:
+        return conn.execute(
+            "SELECT event_id, content_hash, hash_version, status FROM ingest_events"
+            " WHERE namespace=? AND article_id=?"
+            " AND status IN ('accepted','duplicate')"
+            " ORDER BY rowid DESC LIMIT 1",
+            (namespace, article_id),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+
+
 def _event_superseded_reason(
     conn: sqlite3.Connection,
     namespace: str,
@@ -720,45 +736,28 @@ def _event_superseded_reason(
         return "event_superseded"
     if status in ("conflict", "rejected"):
         return "event_not_active"
-    try:
-        analyzed = conn.execute(
-            "SELECT content_hash, hash_version FROM analyzed_articles WHERE article_id=?",
-            (article_id,),
-        ).fetchone()
-    except sqlite3.OperationalError:
-        analyzed = None
-    if analyzed is not None:
-        ach = str(analyzed["content_hash"] or "")
-        ahv = str(analyzed["hash_version"] or "")
-        if (ach and ach != content_hash) or (ahv and ahv != hash_version):
-            return "event_superseded"
-    try:
-        latest = conn.execute(
-            "SELECT content_hash, hash_version FROM ingest_events"
-            " WHERE namespace=? AND article_id=? AND status IN ('accepted','duplicate')"
-            " ORDER BY rowid DESC LIMIT 1",
-            (namespace, article_id),
-        ).fetchone()
-    except sqlite3.OperationalError:
-        latest = None
+    latest = _latest_active_event(conn, namespace, article_id)
     if latest is not None:
         lch = str(latest["content_hash"] or "")
         lhv = str(latest["hash_version"] or "")
         if (lch and lch != content_hash) or (lhv and lhv != hash_version):
             return "event_superseded"
+        # Valid event is authoritative even while analyzed_articles is still
+        # the previous generation marked refreshing.
+        return None
+    # No active event: only then fall back to a settled article projection.
     try:
-        latest_input = conn.execute(
-            "SELECT content_hash, hash_version FROM analysis_article_inputs"
-            " WHERE namespace=? AND article_id=?"
-            " ORDER BY updated_at DESC, rowid DESC LIMIT 1",
-            (namespace, article_id),
+        analyzed = conn.execute(
+            "SELECT content_hash, hash_version, analysis_state FROM analyzed_articles"
+            " WHERE article_id=?",
+            (article_id,),
         ).fetchone()
     except sqlite3.OperationalError:
-        latest_input = None
-    if latest_input is not None:
-        ich = str(latest_input["content_hash"] or "")
-        ihv = str(latest_input["hash_version"] or "")
-        if (ich and ich != content_hash) or (ihv and ihv != hash_version):
+        analyzed = None
+    if analyzed is not None and str(analyzed["analysis_state"] or "") != "refreshing":
+        ach = str(analyzed["content_hash"] or "")
+        ahv = str(analyzed["hash_version"] or "")
+        if (ach and ach != content_hash) or (ahv and ahv != hash_version):
             return "event_superseded"
     return None
 
@@ -775,6 +774,23 @@ def _resolve_compensation_targets(
     seen: set[tuple[str, str, str]] = set()
 
     def _add(article_id: str, content_hash: str | None, hash_version: str | None) -> None:
+        if not (content_hash and hash_version):
+            latest = _latest_active_event(conn, namespace, article_id)
+            if latest is not None:
+                content_hash = str(latest["content_hash"] or "")
+                hash_version = str(latest["hash_version"] or "")
+            else:
+                try:
+                    analyzed = conn.execute(
+                        "SELECT content_hash, hash_version FROM analyzed_articles"
+                        " WHERE article_id=?",
+                        (article_id,),
+                    ).fetchone()
+                except sqlite3.OperationalError:
+                    analyzed = None
+                if analyzed is not None:
+                    content_hash = str(analyzed["content_hash"] or "")
+                    hash_version = str(analyzed["hash_version"] or "")
         if content_hash and hash_version:
             row = conn.execute(
                 "SELECT * FROM analysis_article_inputs WHERE namespace=? AND article_id=?"
@@ -782,6 +798,8 @@ def _resolve_compensation_targets(
                 (namespace, article_id, content_hash, hash_version),
             ).fetchone()
         else:
+            # Legacy fallback only when neither events nor projection identify
+            # a generation (updated_at/rowid never decide a current generation).
             row = conn.execute(
                 "SELECT * FROM analysis_article_inputs WHERE namespace=? AND article_id=?"
                 " ORDER BY updated_at DESC, rowid DESC LIMIT 1",
@@ -859,124 +877,165 @@ def compensate_stages(
     if now_dt.tzinfo is None:
         now_dt = now_dt.replace(tzinfo=dt.timezone.utc)
     now_iso = analysis_contract.format_utc(now_dt)
-    targets, missing = _resolve_compensation_targets(conn, ns, aids, eids)
-    selected_targets = targets[: max(0, int(limit))]
-    versions = ingest.stage_versions(settings)
-    analysis_version = ingest.analysis_version_for(versions)
-    ordered_stages = [s for s in ALL_STAGES if s in set(selected_stages)]
-    items: list[dict[str, Any]] = []
-    planned = 0
-    written = 0
-    run_id: int | None = None
-    touched_runs: set[int] = set()
+    if apply and not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        targets, missing = _resolve_compensation_targets(conn, ns, aids, eids)
+        selected_targets = targets[: max(0, int(limit))]
+        versions = ingest.stage_versions(settings)
+        analysis_version = ingest.analysis_version_for(versions)
+        ordered_stages = [s for s in ALL_STAGES if s in set(selected_stages)]
+        items: list[dict[str, Any]] = []
+        planned = 0
+        written = 0
+        run_id: int | None = None
+        touched_runs: set[int] = set()
 
-    def _resolve_stage_analysis_version(
-        stage: str,
-        *,
-        aid: str,
-        ch: str,
-        hv: str,
-        planned_versions: dict[str, str],
-    ) -> tuple[str | None, str | None]:
-        """Pick a dependency-consistent analysis_version or reject explicitly."""
-        deps = stage_queue.STAGE_DEPENDENCIES.get(stage, ())
-        if not deps:
-            return analysis_version, None
-        seen: set[str] = set()
-        for dep in deps:
-            if dep in planned_versions:
-                seen.add(planned_versions[dep])
-                continue
-            dep_key = analysis_contract.stage_key_for(
-                namespace=ns,
-                article_id=aid,
-                content_hash=ch,
-                hash_version=hv,
-                stage=dep,
-                stage_version=versions[dep],
-            )
-            dep_row = conn.execute(
-                "SELECT status, error_category, analysis_version"
-                " FROM analysis_stage_runs WHERE stage_key=?",
-                (dep_key,),
-            ).fetchone()
-            if dep_row is None:
-                return None, f"dependency_missing:{dep}"
-            dstatus = str(dep_row["status"] or "")
-            dcat = str(dep_row["error_category"] or "")
-            usable = (
-                (dstatus in ("succeeded", "skipped") and not (dstatus == "skipped" and dcat == "superseded"))
-                or dstatus in ("queued", "running", "retryable")
-            )
-            if not usable:
-                return None, f"dependency_not_ready:{dep}"
-            seen.add(str(dep_row["analysis_version"] or ""))
-        if len(seen) != 1:
-            return None, "dependency_version_mismatch"
-        return next(iter(seen)), None
-
-    def _ensure_run() -> int:
-        nonlocal run_id
-        if run_id is None:
-            run_id = db.create_analysis_run(
-                conn,
-                trigger="reconcile-compensate",
-                namespace=ns,
-                mode="reconcile",
-                analysis_version=analysis_version,
-                params={"source": "reconcile-compensate"},
-                status="queued",
-                now=now_iso,
-                commit=False,
-            )
-            touched_runs.add(run_id)
-        return run_id
-
-    for target in selected_targets:
-        aid = str(target["article_id"])
-        ch = str(target["content_hash"])
-        hv = str(target["hash_version"])
-        raw_parts = target.get("input_parts_json") or "{}"
-        try:
-            input_parts = json.loads(raw_parts)
-        except (TypeError, ValueError):
-            input_parts = {}
-        if not isinstance(input_parts, dict):
-            input_parts = {}
-        planned_versions: dict[str, str] = {}
-        for stage in ordered_stages:
-            stage_ver = versions[stage]
-            stage_hash = ingest.stage_input_hash(stage, input_parts, versions)
-            stage_key = analysis_contract.stage_key_for(
-                namespace=ns,
-                article_id=aid,
-                content_hash=ch,
-                hash_version=hv,
-                stage=stage,
-                stage_version=stage_ver,
-            )
-            existing = conn.execute(
-                "SELECT status, error_category, analysis_run_id, result_ref, analysis_version"
-                " FROM analysis_stage_runs WHERE stage_key=?",
-                (stage_key,),
-            ).fetchone()
-            item: dict[str, Any] = {"article_id": aid, "stage": stage, "written": False}
-            if existing is not None:
-                status = str(existing["status"])
-                category = str(existing["error_category"] or "")
-                superseded_skip = status == "skipped" and category == "superseded"
-                if status in ("succeeded", "skipped") and not superseded_skip:
-                    planned_versions[stage] = str(
-                        existing["analysis_version"] or analysis_version
-                    )
-                    item.update(action="skip", reason="already_complete", status=status)
-                    items.append(item)
+        def _resolve_stage_analysis_version(
+            stage: str,
+            *,
+            aid: str,
+            ch: str,
+            hv: str,
+            planned_versions: dict[str, str],
+        ) -> tuple[str | None, str | None]:
+            """Pick a dependency-consistent analysis_version or reject explicitly."""
+            deps = stage_queue.STAGE_DEPENDENCIES.get(stage, ())
+            if not deps:
+                return analysis_version, None
+            seen: set[str] = set()
+            for dep in deps:
+                if dep in planned_versions:
+                    seen.add(planned_versions[dep])
                     continue
-                if status in ("queued", "running", "retryable"):
-                    planned_versions[stage] = str(
-                        existing["analysis_version"] or analysis_version
+                dep_key = analysis_contract.stage_key_for(
+                    namespace=ns,
+                    article_id=aid,
+                    content_hash=ch,
+                    hash_version=hv,
+                    stage=dep,
+                    stage_version=versions[dep],
+                )
+                dep_row = conn.execute(
+                    "SELECT status, error_category, analysis_version"
+                    " FROM analysis_stage_runs WHERE stage_key=?",
+                    (dep_key,),
+                ).fetchone()
+                if dep_row is None:
+                    return None, f"dependency_missing:{dep}"
+                dstatus = str(dep_row["status"] or "")
+                dcat = str(dep_row["error_category"] or "")
+                usable = (
+                    (dstatus in ("succeeded", "skipped") and not (dstatus == "skipped" and dcat == "superseded"))
+                    or dstatus in ("queued", "running", "retryable")
+                )
+                if not usable:
+                    return None, f"dependency_not_ready:{dep}"
+                seen.add(str(dep_row["analysis_version"] or ""))
+            if len(seen) != 1:
+                return None, "dependency_version_mismatch"
+            return next(iter(seen)), None
+
+        def _ensure_run() -> int:
+            nonlocal run_id
+            if run_id is None:
+                run_id = db.create_analysis_run(
+                    conn,
+                    trigger="reconcile-compensate",
+                    namespace=ns,
+                    mode="reconcile",
+                    analysis_version=analysis_version,
+                    params={"source": "reconcile-compensate"},
+                    status="queued",
+                    now=now_iso,
+                    commit=False,
+                )
+                touched_runs.add(run_id)
+            return run_id
+
+        for target in selected_targets:
+            aid = str(target["article_id"])
+            ch = str(target["content_hash"])
+            hv = str(target["hash_version"])
+            raw_parts = target.get("input_parts_json") or "{}"
+            try:
+                input_parts = json.loads(raw_parts)
+            except (TypeError, ValueError):
+                input_parts = {}
+            if not isinstance(input_parts, dict):
+                input_parts = {}
+            planned_versions: dict[str, str] = {}
+            for stage in ordered_stages:
+                stage_ver = versions[stage]
+                stage_hash = ingest.stage_input_hash(stage, input_parts, versions)
+                stage_key = analysis_contract.stage_key_for(
+                    namespace=ns,
+                    article_id=aid,
+                    content_hash=ch,
+                    hash_version=hv,
+                    stage=stage,
+                    stage_version=stage_ver,
+                )
+                existing = conn.execute(
+                    "SELECT status, error_category, analysis_run_id, result_ref, analysis_version"
+                    " FROM analysis_stage_runs WHERE stage_key=?",
+                    (stage_key,),
+                ).fetchone()
+                item: dict[str, Any] = {"article_id": aid, "stage": stage, "written": False}
+                if existing is not None:
+                    status = str(existing["status"])
+                    category = str(existing["error_category"] or "")
+                    superseded_skip = status == "skipped" and category == "superseded"
+                    if status in ("succeeded", "skipped") and not superseded_skip:
+                        planned_versions[stage] = str(
+                            existing["analysis_version"] or analysis_version
+                        )
+                        item.update(action="skip", reason="already_complete", status=status)
+                        items.append(item)
+                        continue
+                    if status in ("queued", "running", "retryable"):
+                        planned_versions[stage] = str(
+                            existing["analysis_version"] or analysis_version
+                        )
+                        item.update(action="skip", reason="already_pending", status=status)
+                        items.append(item)
+                        continue
+                    target_av, dep_error = _resolve_stage_analysis_version(
+                        stage, aid=aid, ch=ch, hv=hv, planned_versions=planned_versions
                     )
-                    item.update(action="skip", reason="already_pending", status=status)
+                    if dep_error or target_av is None:
+                        item.update(action="reject", reason=dep_error or "dependency_missing")
+                        items.append(item)
+                        continue
+                    planned += 1
+                    planned_versions[stage] = target_av
+                    item.update(action="requeue", reason=f"stage_{status}", status=status)
+                    if apply:
+                        comp_run = _ensure_run()
+                        old_run = existing["analysis_run_id"]
+                        link_run = comp_run
+                        if old_run is not None:
+                            run_row = conn.execute(
+                                "SELECT status FROM analysis_runs WHERE id=?", (int(old_run),)
+                            ).fetchone()
+                            if run_row is not None and str(run_row["status"]) in ("queued", "running"):
+                                link_run = int(old_run)
+                        cur = conn.execute(
+                            "UPDATE analysis_stage_runs SET status='queued', error_category=NULL,"
+                            " error_summary='', result_ref=NULL, engine=NULL, model=NULL,"
+                            " prompt_version=NULL, fallback_reason='', degraded=0,"
+                            " lease_owner=NULL, lease_until=NULL, lease_epoch=lease_epoch+1,"
+                            " next_attempt_at=NULL, retry_after_at=NULL, finished_at=NULL,"
+                            " retry_count=0, budget_deferrals=0, updated_at=?, queued_at=?,"
+                            " analysis_version=?, analysis_run_id=?"
+                            " WHERE stage_key=? AND status=?",
+                            (now_iso, now_iso, target_av, int(link_run), stage_key, status),
+                        )
+                        item["written"] = cur.rowcount > 0
+                        item["run_id"] = int(link_run)
+                        if cur.rowcount > 0:
+                            written += 1
+                            touched_runs.add(int(link_run))
                     items.append(item)
                     continue
                 target_av, dep_error = _resolve_stage_analysis_version(
@@ -986,93 +1045,76 @@ def compensate_stages(
                     item.update(action="reject", reason=dep_error or "dependency_missing")
                     items.append(item)
                     continue
-                planned += 1
                 planned_versions[stage] = target_av
-                item.update(action="requeue", reason=f"stage_{status}", status=status)
+                candidates = conn.execute(
+                    "SELECT stage_key, status, engine, model, prompt_version, result_ref, degraded"
+                    " FROM analysis_stage_runs WHERE namespace=? AND article_id=? AND stage=?"
+                    " AND stage_version=? AND stage_input_hash=?"
+                    " AND status IN ('succeeded','skipped') AND stage_key<>?"
+                    " AND NOT (status='skipped' AND COALESCE(error_category,'')='superseded')"
+                    " ORDER BY CASE status WHEN 'succeeded' THEN 0 ELSE 1 END, updated_at DESC LIMIT 20",
+                    (ns, aid, stage, stage_ver, stage_hash, stage_key),
+                ).fetchall()
+                candidate = None
+                candidate_ref: str | None = None
+                for cand in candidates:
+                    if str(cand["status"]) == "succeeded":
+                        candidate_ref = ingest._resolve_result_key(
+                            conn,
+                            str(cand["stage_key"]),
+                            str(cand["result_ref"]) if cand["result_ref"] else None,
+                            allow_empty=(stage == "embedding"),
+                        )
+                        if candidate_ref is None and stage != "embedding":
+                            continue
+                    else:
+                        candidate_ref = (
+                            str(cand["result_ref"]) if cand["result_ref"] else None
+                        )
+                    candidate = cand
+                    break
+                planned += 1
+                if candidate is not None:
+                    item.update(action="reuse", reason="matching_stage_result", reused=True)
+                    if apply:
+                        comp_run = _ensure_run()
+                        reused_status = "succeeded" if str(candidate["status"]) == "succeeded" else "skipped"
+                        cur = conn.execute(
+                            "INSERT OR IGNORE INTO analysis_stage_runs (stage_key, namespace,"
+                            " article_id, content_hash, hash_version, input_parts_json, stage,"
+                            " stage_version, analysis_version, stage_input_hash, status, attempt,"
+                            " engine, model, prompt_version, result_ref, analysis_run_id, trace_id,"
+                            " finished_at, updated_at, created_at, queued_at, reuse_of, degraded,"
+                            " fallback_reason, duration_ms)"
+                            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (
+                                stage_key, ns, aid, ch, hv, raw_parts, stage, stage_ver,
+                                target_av, stage_hash, reused_status, 0, "cache",
+                                str(candidate["model"] or ""), str(candidate["prompt_version"] or ""),
+                                candidate_ref, comp_run, None, now_iso, now_iso,
+                                now_iso, now_iso, str(candidate["stage_key"]),
+                                int(candidate["degraded"] or 0), "stage_reuse", 0,
+                            ),
+                        )
+                        item["written"] = cur.rowcount > 0
+                        item["run_id"] = comp_run
+                        if cur.rowcount > 0:
+                            written += 1
+                    items.append(item)
+                    continue
+                item.update(action="enqueue", reason="stage_missing")
                 if apply:
                     comp_run = _ensure_run()
-                    old_run = existing["analysis_run_id"]
-                    link_run = comp_run
-                    if old_run is not None:
-                        run_row = conn.execute(
-                            "SELECT status FROM analysis_runs WHERE id=?", (int(old_run),)
-                        ).fetchone()
-                        if run_row is not None and str(run_row["status"]) in ("queued", "running"):
-                            link_run = int(old_run)
-                    cur = conn.execute(
-                        "UPDATE analysis_stage_runs SET status='queued', error_category=NULL,"
-                        " error_summary='', result_ref=NULL, engine=NULL, model=NULL,"
-                        " prompt_version=NULL, fallback_reason='', degraded=0,"
-                        " lease_owner=NULL, lease_until=NULL, lease_epoch=lease_epoch+1,"
-                        " next_attempt_at=NULL, retry_after_at=NULL, finished_at=NULL,"
-                        " retry_count=0, budget_deferrals=0, updated_at=?, queued_at=?,"
-                        " analysis_version=?, analysis_run_id=?"
-                        " WHERE stage_key=? AND status=?",
-                        (now_iso, now_iso, target_av, int(link_run), stage_key, status),
-                    )
-                    item["written"] = cur.rowcount > 0
-                    item["run_id"] = int(link_run)
-                    if cur.rowcount > 0:
-                        written += 1
-                        touched_runs.add(int(link_run))
-                items.append(item)
-                continue
-            target_av, dep_error = _resolve_stage_analysis_version(
-                stage, aid=aid, ch=ch, hv=hv, planned_versions=planned_versions
-            )
-            if dep_error or target_av is None:
-                item.update(action="reject", reason=dep_error or "dependency_missing")
-                items.append(item)
-                continue
-            planned_versions[stage] = target_av
-            candidates = conn.execute(
-                "SELECT stage_key, status, engine, model, prompt_version, result_ref, degraded"
-                " FROM analysis_stage_runs WHERE namespace=? AND article_id=? AND stage=?"
-                " AND stage_version=? AND stage_input_hash=?"
-                " AND status IN ('succeeded','skipped') AND stage_key<>?"
-                " AND NOT (status='skipped' AND COALESCE(error_category,'')='superseded')"
-                " ORDER BY CASE status WHEN 'succeeded' THEN 0 ELSE 1 END, updated_at DESC LIMIT 20",
-                (ns, aid, stage, stage_ver, stage_hash, stage_key),
-            ).fetchall()
-            candidate = None
-            candidate_ref: str | None = None
-            for cand in candidates:
-                if str(cand["status"]) == "succeeded":
-                    candidate_ref = ingest._resolve_result_key(
-                        conn,
-                        str(cand["stage_key"]),
-                        str(cand["result_ref"]) if cand["result_ref"] else None,
-                        allow_empty=(stage == "embedding"),
-                    )
-                    if candidate_ref is None and stage != "embedding":
-                        continue
-                else:
-                    candidate_ref = (
-                        str(cand["result_ref"]) if cand["result_ref"] else None
-                    )
-                candidate = cand
-                break
-            planned += 1
-            if candidate is not None:
-                item.update(action="reuse", reason="matching_stage_result", reused=True)
-                if apply:
-                    comp_run = _ensure_run()
-                    reused_status = "succeeded" if str(candidate["status"]) == "succeeded" else "skipped"
                     cur = conn.execute(
                         "INSERT OR IGNORE INTO analysis_stage_runs (stage_key, namespace,"
                         " article_id, content_hash, hash_version, input_parts_json, stage,"
                         " stage_version, analysis_version, stage_input_hash, status, attempt,"
-                        " engine, model, prompt_version, result_ref, analysis_run_id, trace_id,"
-                        " finished_at, updated_at, created_at, queued_at, reuse_of, degraded,"
-                        " fallback_reason, duration_ms)"
-                        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        " analysis_run_id, trace_id, updated_at, created_at, queued_at)"
+                        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (
                             stage_key, ns, aid, ch, hv, raw_parts, stage, stage_ver,
-                            target_av, stage_hash, reused_status, 0, "cache",
-                            str(candidate["model"] or ""), str(candidate["prompt_version"] or ""),
-                            candidate_ref, comp_run, None, now_iso, now_iso,
-                            now_iso, now_iso, str(candidate["stage_key"]),
-                            int(candidate["degraded"] or 0), "stage_reuse", 0,
+                            target_av, stage_hash, "queued", 0, comp_run, None,
+                            now_iso, now_iso, now_iso,
                         ),
                     )
                     item["written"] = cur.rowcount > 0
@@ -1080,44 +1122,27 @@ def compensate_stages(
                     if cur.rowcount > 0:
                         written += 1
                 items.append(item)
-                continue
-            item.update(action="enqueue", reason="stage_missing")
-            if apply:
-                comp_run = _ensure_run()
-                cur = conn.execute(
-                    "INSERT OR IGNORE INTO analysis_stage_runs (stage_key, namespace,"
-                    " article_id, content_hash, hash_version, input_parts_json, stage,"
-                    " stage_version, analysis_version, stage_input_hash, status, attempt,"
-                    " analysis_run_id, trace_id, updated_at, created_at, queued_at)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (
-                        stage_key, ns, aid, ch, hv, raw_parts, stage, stage_ver,
-                        target_av, stage_hash, "queued", 0, comp_run, None,
-                        now_iso, now_iso, now_iso,
-                    ),
-                )
-                item["written"] = cur.rowcount > 0
-                item["run_id"] = comp_run
-                if cur.rowcount > 0:
-                    written += 1
-            items.append(item)
-    if apply:
-        for rid in sorted(touched_runs):
-            stage_queue.refresh_run_status(conn, rid, now=now_dt)
-        conn.commit()
-    return {
-        "dry_run": not apply,
-        "apply": bool(apply),
-        "namespace": ns,
-        "stages": selected_stages,
-        "limit": int(limit),
-        "targets": len(selected_targets),
-        "planned": planned,
-        "written": written,
-        "items": items,
-        "missing": missing,
-        "run_id": run_id,
-    }
+        if apply:
+            for rid in sorted(touched_runs):
+                stage_queue.refresh_run_status(conn, rid, now=now_dt)
+            conn.commit()
+        return {
+            "dry_run": not apply,
+            "apply": bool(apply),
+            "namespace": ns,
+            "stages": selected_stages,
+            "limit": int(limit),
+            "targets": len(selected_targets),
+            "planned": planned,
+            "written": written,
+            "items": items,
+            "missing": missing,
+            "run_id": run_id,
+        }
+    except BaseException:
+        if apply and conn.in_transaction:
+            conn.rollback()
+        raise
 
 
 def run_reconcile(

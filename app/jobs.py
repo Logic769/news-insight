@@ -112,6 +112,63 @@ def _other_active_jobs_on_run(
     return int(row[0] or 0) if row is not None else 0
 
 
+def _stage_run_ids_for_job(
+    conn: sqlite3.Connection, job_id: str, primary_run_id: int | None = None
+) -> list[int]:
+    """Linked runs of this job that currently own at least one stage row."""
+    linked = stage_queue.job_run_ids(conn, job_id, primary_run_id)
+    if not linked:
+        return []
+    placeholders = ",".join("?" for _ in linked)
+    rows = conn.execute(
+        "SELECT DISTINCT analysis_run_id FROM analysis_stage_runs"
+        f" WHERE analysis_run_id IN ({placeholders})"
+        " ORDER BY analysis_run_id",
+        tuple(linked),
+    ).fetchall()
+    return [int(row[0]) for row in rows if row[0] is not None]
+
+
+def _prelink_reused_run_dependencies(
+    conn: sqlite3.Connection,
+    *,
+    job_id: str,
+    namespace: str,
+    events: list[dict[str, Any]],
+    run_id: int,
+    force: bool,
+    now_iso: str,
+) -> set[int]:
+    """Register reused run dependencies before ingest commits (closes cancel race)."""
+    linked: set[int] = set()
+    if force:
+        # Explicit force reruns go to the job's own primary run.
+        return linked
+    for ev in events:
+        article_id = str(ev.get("article_id") or "")
+        if not article_id:
+            continue
+        row = conn.execute(
+            "SELECT content_hash, hash_version, analysis_run_id FROM ingest_events"
+            " WHERE namespace=? AND article_id=?"
+            " AND status IN ('accepted','duplicate') ORDER BY rowid DESC LIMIT 1",
+            (namespace, article_id),
+        ).fetchone()
+        if row is None or row["analysis_run_id"] is None:
+            continue
+        if (
+            str(row["content_hash"] or "") != str(ev.get("content_hash") or "")
+            or str(row["hash_version"] or "") != str(ev.get("hash_version") or "")
+        ):
+            continue
+        reused_run = int(row["analysis_run_id"])
+        if reused_run == int(run_id):
+            continue
+        stage_queue.link_job_run(conn, job_id, reused_run, now_iso)
+        linked.add(reused_run)
+    return linked
+
+
 _UNSET = object()
 
 
@@ -231,19 +288,50 @@ def _mark_stale_legacy_jobs(
                 (int(run_id),),
             ).fetchone()
             if has_stage is not None:
-                # If the enqueue owner died before closing its marker, close it
-                # here (only when the ownership lease is free) so already
-                # accepted stages can still project a terminal job state.
+                # A free lease proves the enqueue owner died, not that every
+                # chunk was enqueued. Record an explicit interruption instead
+                # of silently closing the marker as a complete batch.
                 lease = job_lease_lock(Path(data_dir), job_id)
                 if lease.acquire(blocking=False):
                     try:
-                        changed = conn.execute(
-                            "UPDATE analysis_jobs SET enqueue_complete=1"
-                            " WHERE id=? AND COALESCE(enqueue_complete,1)=0",
+                        job_row = conn.execute(
+                            "SELECT enqueue_complete FROM analysis_jobs WHERE id=?",
                             (job_id,),
+                        ).fetchone()
+                        incomplete = (
+                            job_row is not None
+                            and job_row["enqueue_complete"] is not None
+                            and int(job_row["enqueue_complete"]) == 0
                         )
-                        if changed.rowcount:
-                            conn.commit()
+                        if incomplete:
+                            result = json.dumps(
+                                {
+                                    "interrupted": True,
+                                    "reason": "enqueue_interrupted",
+                                    "run_id": int(run_id) if run_id is not None else None,
+                                },
+                                ensure_ascii=False,
+                            )
+                            changed = conn.execute(
+                                "UPDATE analysis_jobs SET status='failed', error=?,"
+                                " error_category='enqueue_interrupted', result=?, partial=1,"
+                                " finished_at=?, heartbeat_at=?, enqueue_complete=1"
+                                " WHERE id=? AND status IN ('queued','running')"
+                                " AND COALESCE(enqueue_complete,1)=0",
+                                (
+                                    "enqueue_interrupted: 入队进程异常退出，批次未完整入队",
+                                    result,
+                                    db._now(),
+                                    db._now_utc(),
+                                    job_id,
+                                ),
+                            )
+                            if changed.rowcount:
+                                LOG.warning(
+                                    "标记入队中断的作业为 failed %s",
+                                    job_id[:8],
+                                )
+                                conn.commit()
                     finally:
                         lease.release()
                 stage_queue.refresh_run_status(conn, int(run_id))
@@ -659,6 +747,34 @@ class JobManager:
         existing_candidates: set[int] = set()
         for offset in range(0, len(events), ingest.MAX_EVENTS_PER_BATCH):
             chunk = events[offset : offset + ingest.MAX_EVENTS_PER_BATCH]
+            # Register reused-run dependencies before ingest's own commit so
+            # cancel(job1) can never observe the new job without its link.
+            pre_conn = db.connect(self.settings.db_path)
+            try:
+                pre_conn.execute("BEGIN IMMEDIATE")
+                status_row = pre_conn.execute(
+                    "SELECT status FROM analysis_jobs WHERE id=?", (job_id,)
+                ).fetchone()
+                if status_row is not None and str(status_row["status"]) in (
+                    "queued", "running"
+                ):
+                    prelinked = _prelink_reused_run_dependencies(
+                        pre_conn,
+                        job_id=job_id,
+                        namespace=namespace,
+                        events=chunk,
+                        run_id=int(run_id),
+                        force=bool(force),
+                        now_iso=analysis_contract.format_utc(),
+                    )
+                    existing_candidates.update(prelinked)
+                pre_conn.commit()
+            except BaseException:
+                if pre_conn.in_transaction:
+                    pre_conn.rollback()
+                raise
+            finally:
+                pre_conn.close()
             conn = db.connect(self.settings.db_path)
             try:
                 def _job_still_active(check_conn: sqlite3.Connection) -> bool:
@@ -1094,25 +1210,35 @@ class JobManager:
         job: dict[str, Any],
         *,
         reset_recovery: bool = True,
+        stage_run_ids: list[int] | None = None,
     ) -> dict[str, Any]:
-        """Re-queue only unfinished stage rows for a ledger-backed job."""
+        """Re-queue unfinished stage rows across every linked ledger run."""
         now_iso = analysis_contract.format_utc()
         now_dt = analysis_contract.parse_utc(now_iso) or dt.datetime.now(dt.timezone.utc)
-        conn.execute(
-            "UPDATE analysis_stage_runs SET status='queued', error_category=NULL,"
-            " error_summary='', result_ref=NULL, engine=NULL, model=NULL, prompt_version=NULL,"
-            " fallback_reason='', degraded=0, lease_owner=NULL, lease_until=NULL,"
-            " lease_epoch=lease_epoch+1, next_attempt_at=NULL, retry_after_at=NULL,"
-            " finished_at=NULL, updated_at=?, queued_at=COALESCE(queued_at, ?)"
-            " WHERE analysis_run_id=? AND status IN ('cancelled','queued','retryable')",
-            (now_iso, now_iso, int(run_id)),
+        linked_runs = (
+            [int(r) for r in stage_run_ids]
+            if stage_run_ids is not None
+            else _stage_run_ids_for_job(conn, job_id, int(run_id))
         )
-        conn.execute(
-            "UPDATE analysis_runs SET status='queued', finished_at=NULL, error_category=NULL,"
-            " error_summary='', retry_after_at=NULL, lease_owner=NULL, lease_until=NULL,"
-            " started_at=COALESCE(started_at, ?), updated_at=? WHERE id=?",
-            (now_iso, now_iso, int(run_id)),
-        )
+        if not linked_runs:
+            linked_runs = [int(run_id)]
+        for target_run in linked_runs:
+            conn.execute(
+                "UPDATE analysis_stage_runs SET status='queued', error_category=NULL,"
+                " error_summary='', result_ref=NULL, engine=NULL, model=NULL, prompt_version=NULL,"
+                " fallback_reason='', degraded=0, lease_owner=NULL, lease_until=NULL,"
+                " lease_epoch=lease_epoch+1, next_attempt_at=NULL, retry_after_at=NULL,"
+                " finished_at=NULL, updated_at=?, queued_at=COALESCE(queued_at, ?)"
+                " WHERE analysis_run_id=? AND status IN ('cancelled','queued','retryable')",
+                (now_iso, now_iso, int(target_run)),
+            )
+        for target_run in linked_runs:
+            conn.execute(
+                "UPDATE analysis_runs SET status='queued', finished_at=NULL, error_category=NULL,"
+                " error_summary='', retry_after_at=NULL, lease_owner=NULL, lease_until=NULL,"
+                " started_at=COALESCE(started_at, ?), updated_at=? WHERE id=?",
+                (now_iso, now_iso, int(target_run)),
+            )
         conn.execute(
             "UPDATE analysis_jobs SET status='queued', finished_at=NULL, error='',"
             " error_category=NULL, retry_after_at=NULL, heartbeat_at=? WHERE id=?",
@@ -1124,7 +1250,8 @@ class JobManager:
                 " WHERE id=?",
                 (job_id,),
             )
-        stage_queue.refresh_run_status(conn, int(run_id), now=now_dt)
+        for target_run in linked_runs:
+            stage_queue.refresh_run_status(conn, int(target_run), now=now_dt)
         conn.commit()
         return db.get_analysis_job(conn, job_id) or job
 
@@ -1149,32 +1276,31 @@ class JobManager:
                 error = str(job.get("error") or "")
                 category = str(job.get("error_category") or "")
                 run_id_raw = job.get("analysis_run_id")
-                stage_run_id: int | None = None
-                stage_count = 0
-                if run_id_raw is not None:
-                    stage_run_id = int(run_id_raw)
-                    row_count = conn.execute(
-                        "SELECT COUNT(*) FROM analysis_stage_runs WHERE analysis_run_id=?",
-                        (stage_run_id,),
-                    ).fetchone()
-                    stage_count = int(row_count[0] or 0) if row_count is not None else 0
-                if stage_count > 0 and stage_run_id is not None:
+                stage_run_id: int | None = (
+                    int(run_id_raw) if run_id_raw is not None else None
+                )
+                stage_run_ids = _stage_run_ids_for_job(conn, job_id, stage_run_id)
+                if stage_run_ids:
                     if status in ("succeeded", "failed"):
                         raise ValueError("作业已结束，不能恢复")
                     if status not in ("cancelled", "queued", "running"):
                         raise ValueError("作业不是可恢复的暂停/取消状态")
                     if status == "cancelled":
+                        placeholders = ",".join("?" for _ in stage_run_ids)
                         pending_row = conn.execute(
                             "SELECT COUNT(*) FROM analysis_stage_runs"
-                            " WHERE analysis_run_id=?"
+                            f" WHERE analysis_run_id IN ({placeholders})"
                             " AND status IN ('cancelled','queued','retryable')",
-                            (stage_run_id,),
+                            tuple(stage_run_ids),
                         ).fetchone()
                         pending_count = int(pending_row[0] or 0) if pending_row is not None else 0
                         if pending_count <= 0:
                             raise ValueError("作业没有可恢复的未完成阶段")
+                    primary_run = (
+                        stage_run_id if stage_run_id in stage_run_ids else stage_run_ids[0]
+                    )
                     return self._resume_stage_job_locked(
-                        conn, job_id, stage_run_id, job
+                        conn, job_id, primary_run, job, stage_run_ids=stage_run_ids
                     )
                 if not db.is_paused_job(status, error, category):
                     raise ValueError("作业不是可恢复的预算/熔断暂停状态")
@@ -1298,18 +1424,16 @@ class JobManager:
             if not candidates:
                 return None
             candidate = candidates[0]
+            job_id = str(candidate["id"])
             run_id = candidate.get("analysis_run_id")
-            if run_id is None:
+            primary_run = int(run_id) if run_id is not None else None
+            stage_run_ids = _stage_run_ids_for_job(conn, job_id, primary_run)
+            if not stage_run_ids:
                 return None
-            count_row = conn.execute(
-                "SELECT COUNT(*) FROM analysis_stage_runs WHERE analysis_run_id=?",
-                (int(run_id),),
-            ).fetchone()
-            if count_row is None or int(count_row[0] or 0) <= 0:
-                return None
+            if primary_run is None or primary_run not in stage_run_ids:
+                primary_run = stage_run_ids[0]
         finally:
             conn.close()
-        job_id = str(candidate["id"])
         result: dict[str, Any] = {
             "enabled": True, "recovered": 0, "job_ids": [], "reason": "",
         }
@@ -1333,7 +1457,7 @@ class JobManager:
                     result["reason"] = "lost_claim"
                     return result
                 self._resume_stage_job_locked(
-                    conn, job_id, int(run_id), candidate, reset_recovery=False
+                    conn, job_id, int(primary_run), candidate, reset_recovery=False
                 )
                 result["recovered"] = 1
                 result["job_ids"] = [job_id[:8] + "…"]
