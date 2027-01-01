@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from app import analysis_contract, ingest
+from app import analysis_contract, ingest, namespace_guard
 
 SCHEMA_VERSIONS = [1]
 PAYLOAD_VERSIONS = [1, 2]
@@ -41,6 +41,8 @@ READINESS_REASONS = (
     "failed_stages_threshold",
     "legacy_jobs_active",
     "capability_unsupported_payload_version",
+    "namespace_binding_conflict",
+    "namespace_binding_missing",
 )
 
 
@@ -435,6 +437,19 @@ def operational_summary(
     try:
         conn = _connect_readonly(settings.db_path)
         conn.execute("BEGIN")
+        ns_diag = namespace_guard.namespace_binding_diagnostics(
+            conn,
+            expected_namespace=analysis_contract.configured_namespace(),
+            deep=False,
+        )
+        namespace_ok = ns_diag.get("state") == "bound_matching"
+        namespace_reason = None
+        if not namespace_ok:
+            namespace_reason = (
+                "namespace_binding_conflict"
+                if ns_diag.get("conflict_type")
+                else "namespace_binding_missing"
+            )
         try:
             heartbeat_rows = conn.execute("SELECT * FROM stage_worker_heartbeats").fetchall()
         except sqlite3.OperationalError as exc:
@@ -452,7 +467,7 @@ def operational_summary(
         if mode != "worker":
             worker_reasons.insert(0, "stage_queue_mode_not_worker")
         worker_healthy = (
-            mode == "worker" and hb["worker_ok"] and hb["reaper_ok"]
+            mode == "worker" and hb["worker_ok"] and hb["reaper_ok"] and namespace_ok
         )
         counts = {"queued": 0, "running": 0, "retryable": 0}
         for row in conn.execute(
@@ -514,6 +529,8 @@ def operational_summary(
             "reaper_age_seconds": hb["reaper_age_seconds"],
         }
         reasons = list(dict.fromkeys(worker_reasons + queue_reasons))
+        if namespace_reason is not None:
+            reasons.append(namespace_reason)
         return {
             **base,
             "available": True,
@@ -563,6 +580,17 @@ def collect_readiness(
         conn = _connect_readonly(settings.db_path)
         conn.execute("BEGIN")
         conn.execute("SELECT 1 FROM ingest_events LIMIT 1").fetchone()
+        ns_diag = namespace_guard.namespace_binding_diagnostics(
+            conn, expected_namespace=analysis_contract.configured_namespace()
+        )
+        namespace_ok = ns_diag.get("state") == "bound_matching"
+        namespace_reason = None
+        if not namespace_ok:
+            namespace_reason = (
+                "namespace_binding_conflict"
+                if ns_diag.get("conflict_type")
+                else "namespace_binding_missing"
+            )
         # --- ingest capability ---
         payload_versions = list(PAYLOAD_VERSIONS)
         ordering = ORDERING
@@ -574,7 +602,9 @@ def collect_readiness(
         reasons: list[str] = []
         if not capability_ok:
             reasons.append("capability_unsupported_payload_version")
-        ingest_ok = capability_ok
+        if namespace_reason is not None:
+            reasons.append(namespace_reason)
+        ingest_ok = capability_ok and namespace_ok
 
         # --- stage_worker heartbeat ---
         mode = thresholds["mode"]
@@ -706,6 +736,12 @@ def collect_readiness(
                 "payload_versions": payload_versions,
                 "max_body_bytes": thresholds["max_body_bytes"],
                 "max_events_per_batch": thresholds["max_events_per_batch"],
+                "namespace_binding": {
+                    "ok": namespace_ok,
+                    "state": ns_diag.get("state"),
+                    "namespace_count": ns_diag.get("namespace_count"),
+                    "conflict_type": ns_diag.get("conflict_type"),
+                },
             },
             "stage_worker": {
                 "ok": worker_ok,

@@ -559,6 +559,7 @@ docker compose exec news-insight python -m app backfill-embeddings --limit 2000 
 | `analysis_article_inputs` | WP3/WP4 当前 generation 输入快照（namespace+article_id+content_hash+hash_version 主键）：标题/正文/body_html/发布时间/来源等在阶段恢复时读取；不存密钥/HTTP 头 |
 | `analysis_stage_runs` | WP3/WP4 阶段幂等/队列表（`stage_key` 主键，唯一约束含 namespace/article/content_hash/hash_version/stage/stage_version），含 status（queued/running/succeeded/retryable/failed/skipped）/engine/model/prompt_version/result_ref/reuse_of/degraded/lease_owner/lease_until/lease_epoch/heartbeat_at/attempt/retry_count/provider_attempts/budget_deferrals/retry_after_at/next_attempt_at/error_category/error_summary/duration_ms；WP6 additive `rule_version`/`confidence` |
 | `analysis_stage_results` | WP3 阶段结果（`stage_key` 主键）：只存派生 JSON 与 result_hash/updated_at，不存 prompt/原文/密钥 |
+| `analysis_store_identity` | 单库单 namespace 绑定（`singleton=1` 唯一行）：namespace/created_at；写入口与 readiness 以库内持久绑定为准，`PRAGMA user_version` 仍只用于搜索归一化 |
 | `analysis_shadow_results` | WP6 shadow 对照结果（脱敏）：article_ref 伪名/source/stage/dimension/baseline+candidate 的 engine/version/prompt_version/confidence/label/value_json/agree/fallback_reason；不存正文、标题、URL、prompt、evidence；按 `ANALYSIS_SHADOW_RETENTION_DAYS`（默认 7 天）由 prune 清理 |
 
 ### WP3 增量事件、对账与 freshness

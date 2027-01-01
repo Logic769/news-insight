@@ -35,6 +35,7 @@ from app import (
     checklist_service,
     db,
     idempotency,
+    namespace_guard,
     recommend,
     search_semantic,
     telemetry,
@@ -2088,7 +2089,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             result = await run_in_threadpool(_run_ingest)
         except ingest_mod.IngestRequestError as exc:
             raise wire.http_error(
-                exc.status_code, exc.message, code=None, retryable=False
+                exc.status_code, exc.message, code=exc.reason, retryable=False
             ) from exc
         public = ingest_mod.public_ingest_response(result)
         status_code = int(result.get("http_status") or 200)
@@ -3195,6 +3196,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             status_code=mapped.status_code,
             content={"error": error},
             headers=getattr(mapped, "headers", None),
+        )
+
+    @app.exception_handler(namespace_guard.NamespaceBindingError)
+    async def namespace_binding_error_handler(
+        request: Request, exc: namespace_guard.NamespaceBindingError
+    ):
+        status_code = (
+            409 if exc.reason == namespace_guard.REASON_CONFLICT else 503
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content={
+                "error": {
+                    "code": exc.reason,
+                    "status": status_code,
+                    "message": str(exc),
+                    "retryable": False,
+                }
+            },
         )
 
     @app.exception_handler(HTTPException)
