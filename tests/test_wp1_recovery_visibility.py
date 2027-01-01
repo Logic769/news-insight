@@ -1236,11 +1236,22 @@ def test_recovered_job_holds_analyze_lock_until_completion_and_blocks_others(tmp
         assert status == "succeeded", status
         assert calls["n"] == 1
         # After completion the lock is acquirable exactly once (no stale/double release).
+        # Terminal status is committed just before _run()'s finally releases the
+        # lock, so an immediate non-blocking probe can legitimately race the
+        # worker thread on a loaded runner; wait briefly for the release.
         probe = ProcessFileLock(data_dir=settings.data_dir)
+        acquired = False
         try:
-            assert probe.acquire(blocking=False) is True
+            lock_deadline = time.time() + 5
+            while time.time() < lock_deadline:
+                if probe.acquire(blocking=False):
+                    acquired = True
+                    break
+                time.sleep(0.02)
+            assert acquired is True
         finally:
-            probe.release()
+            if acquired:
+                probe.release()
         assert manager._lock.acquire(blocking=False) is True
         manager._lock.release()
         conn = db.connect(settings.db_path)
