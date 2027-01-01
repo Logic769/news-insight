@@ -27,13 +27,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from app import analysis_contract
 from app.input_budget import stage_budget
 
 LOG = logging.getLogger("news_insight.stage_cache")
 
-CACHE_VERSION = "wp7-stage-cache-v1"
+CACHE_VERSION = "wp7-stage-cache-v3"
 CACHEABLE_STAGES = ("normalize", "classify", "relevance", "tags", "extract", "value")
 CACHE_DEFAULT_TTL_SECONDS = 7 * 24 * 3600
 CACHE_DEFAULT_MAX_ENTRIES = 10000
@@ -62,11 +63,13 @@ class StageCacheKey:
     config_hash: str
     stage_input_hash: str = ""
     stage_key_ref: str = ""
+    article_id: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "cache_key": self.cache_key,
             "namespace": self.namespace,
+            "article_id": self.article_id,
             "content_hash": self.content_hash,
             "hash_version": self.hash_version,
             "stage": self.stage,
@@ -76,6 +79,7 @@ class StageCacheKey:
             "model_version": self.model_version,
             "config_hash": self.config_hash,
             "stage_input_hash": self.stage_input_hash,
+            "input_hash": self.stage_input_hash,
             "stage_key_ref": self.stage_key_ref,
         }
 
@@ -101,6 +105,7 @@ class StageCacheEntry:
     expires_at: str | None = None
     hit_count: int = 0
     size_bytes: int = 0
+    avoided_tokens_est: int = 0
 
 
 def _now_dt(now: Any = None) -> dt.datetime:
@@ -156,12 +161,17 @@ def build_stage_cache_key(
     config_hash: str = "",
     hash_version: str = "",
     namespace: str = "news",
+    article_id: str = "",
+    stage_input_hash: str = "",
+    input_hash: str = "",
 ) -> str:
     """Deterministic cache key over the WP7 key tuple (plus WP3 hash_version)."""
     payload = {
         "v": CACHE_VERSION,
         "namespace": str(namespace or "news"),
+        "article_id": str(article_id or ""),
         "content_hash": str(content_hash or ""),
+        "input_hash": str(stage_input_hash or input_hash or ""),
         "hash_version": str(hash_version or ""),
         "stage": str(stage or ""),
         "stage_version": str(stage_version or ""),
@@ -369,6 +379,7 @@ def stage_config_hash(
         "llm_temperature": getattr(settings, "llm_temperature", None),
         "llm_configured": bool(getattr(settings, "llm_enabled", bool(getattr(settings, "llm_api_key", "")))),
         "llm_kill_switch": bool(getattr(settings, "llm_kill_switch", False)),
+        "llm_endpoint_fingerprint": _llm_endpoint_fingerprint(settings),
     }
     if s in ("classify", "relevance", "tags", "value"):
         # WP6 routing mode affects which engine produces the primary result:
@@ -412,6 +423,38 @@ def stage_config_hash(
     return analysis_contract.sha256_prefixed(analysis_contract.canonical_json(base))
 
 
+def _llm_endpoint_fingerprint(settings: Any) -> str:
+    """Stable digest of the configured LLM endpoint without credentials.
+
+    Only scheme/host/port/path participate; userinfo, query, fragment and API
+    keys are never included or persisted. Switching LLM_BASE_URL therefore
+    changes the cache config hash and invalidates results produced by the old
+    endpoint.
+    """
+    raw = str(getattr(settings, "llm_base_url", "") or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return ""
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower()
+    if not scheme or not host:
+        return ""
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        port = None
+    host_part = f"[{host}]" if ":" in host else host
+    authority = host_part + (f":{port}" if port else "")
+    path = (parts.path or "").rstrip("/")
+    canonical = f"{scheme}://{authority}{path}"
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
 def build_cache_key_for_stage(
     *,
     settings: Any,
@@ -426,6 +469,7 @@ def build_cache_key_for_stage(
     namespace: str = "news",
     stage_input_hash: str = "",
     stage_key_ref: str = "",
+    input_hash: str = "",
     article_id: str = "",
     source: str = "",
 ) -> StageCacheKey:
@@ -448,6 +492,8 @@ def build_cache_key_for_stage(
         config_hash=config_v,
         hash_version=str(hash_version or ""),
         namespace=str(namespace or "news"),
+        article_id=str(article_id or ""),
+        stage_input_hash=str(stage_input_hash or input_hash or ""),
     )
     return StageCacheKey(
         cache_key=key,
@@ -460,8 +506,9 @@ def build_cache_key_for_stage(
         prompt_version=prompt_v,
         model_version=model_v,
         config_hash=config_v,
-        stage_input_hash=str(stage_input_hash or ""),
+        stage_input_hash=str(stage_input_hash or input_hash or ""),
         stage_key_ref=str(stage_key_ref or ""),
+        article_id=str(article_id or ""),
     )
 
 
@@ -784,6 +831,8 @@ def explain_cache_miss(
     prompt_version: str = "",
     model_version: str = "",
     config_hash: str = "",
+    article_id: str = "",
+    stage_input_hash: str = "",
     now: Any = None,
 ) -> str:
     """Human/report-friendly miss reason (never raises; best-effort)."""
@@ -793,11 +842,19 @@ def explain_cache_miss(
             " prompt_version, model_version, config_hash, expires_at FROM stage_cache"
             " WHERE content_hash = ? AND stage = ?"
             + (" AND namespace = ?" if namespace else "")
+            + (
+                " AND EXISTS (SELECT 1 FROM stage_cache_articles a"
+                " WHERE a.cache_key = stage_cache.cache_key AND a.article_id = ?)"
+                if article_id
+                else ""
+            )
             + " LIMIT 20"
         )
         params: tuple[Any, ...] = (str(content_hash or ""), str(stage or ""))
         if namespace:
             params = (*params, str(namespace))
+        if article_id:
+            params = (*params, str(article_id))
         rows = conn.execute(sql, params).fetchall()
     except sqlite3.Error:
         return "cache_unavailable"
@@ -808,6 +865,7 @@ def explain_cache_miss(
         schema_version=schema_version, prompt_version=prompt_version,
         model_version=model_version, config_hash=config_hash, hash_version=hash_version,
         namespace=namespace or str(r["namespace"] or "news"),
+        article_id=article_id, stage_input_hash=stage_input_hash,
     ) for r in rows):
         return "expired_or_invalid"
     reasons: list[str] = []
@@ -835,6 +893,223 @@ def explain_cache_miss(
     return "; ".join(dict.fromkeys(reasons))[:120]
 
 
+def _lookup_stage_cache_read_only(
+    conn: sqlite3.Connection,
+    cache_key_str: str,
+    components: dict[str, Any],
+    *,
+    stage: str | None,
+    namespace: str | None,
+    article_id: str | None,
+    settings: Any,
+    now: Any,
+    record_event: bool,
+    events_out: list[dict[str, Any]] | None,
+) -> StageCacheEntry | None:
+    """Read-only lookup for legacy worker threads (no writes/deletes/events).
+
+    Hit telemetry/counters are deferred to the main SQLite writer via
+    mark_cache_hit; misses/expired/corrupt reasons are returned in events_out.
+    """
+    started = time.monotonic()
+    if stage is not None:
+        components["stage"] = stage
+    if namespace is not None:
+        components["namespace"] = namespace
+
+    def _emit(event: str, reason: str, stage_v: str, size: int = 0) -> None:
+        if not record_event or events_out is None:
+            return
+        events_out.append({
+            "event": event,
+            "reason": reason,
+            "stage": stage_v,
+            "cache_key": cache_key_str,
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "size_bytes": size,
+        })
+
+    actual_stage = str(components.get("stage") or stage or "")
+    if settings is not None and _settings_int(
+        settings, "stage_cache_ttl_seconds", CACHE_DEFAULT_TTL_SECONDS
+    ) <= 0:
+        _emit("skip", "ttl_disabled", actual_stage)
+        return None
+    try:
+        row = conn.execute(
+            "SELECT * FROM stage_cache WHERE cache_key = ?", (cache_key_str,)
+        ).fetchone()
+    except sqlite3.Error:
+        _emit("fallback", "cache_unavailable", actual_stage)
+        return None
+    if row is not None:
+        actual_stage = str(components.get("stage") or stage or row["stage"]) or ""
+    if row is None:
+        reason = "not_found"
+        if components.get("content_hash") and actual_stage:
+            try:
+                reason = explain_cache_miss(
+                    conn,
+                    content_hash=str(components.get("content_hash") or ""),
+                    stage=actual_stage,
+                    namespace=str(components.get("namespace") or namespace or ""),
+                    hash_version=str(components.get("hash_version") or ""),
+                    stage_version=str(components.get("stage_version") or ""),
+                    schema_version=str(components.get("schema_version") or ""),
+                    prompt_version=str(components.get("prompt_version") or ""),
+                    model_version=str(components.get("model_version") or ""),
+                    config_hash=str(components.get("config_hash") or ""),
+                    article_id=str(components.get("article_id") or article_id or ""),
+                    stage_input_hash=str(components.get("stage_input_hash") or ""),
+                    now=now,
+                )
+            except Exception:
+                reason = "not_found"
+        _emit("miss", reason, actual_stage)
+        return None
+    current = _now_dt(now)
+    expires = _parse_iso(row["expires_at"])
+    if expires is not None and expires <= current:
+        _emit("expired", "ttl_expired", actual_stage, int(row["size_bytes"] or 0))
+        return None
+    try:
+        result = json.loads(row["result_json"])
+    except (TypeError, ValueError):
+        result = None
+    valid = False
+    reason = "corrupt_json"
+    if isinstance(result, dict):
+        try:
+            expected_hash = analysis_contract.sha256_prefixed(
+                analysis_contract.canonical_json(result)
+            )
+        except (TypeError, ValueError):
+            expected_hash = ""
+        stored_hash = str(row["result_hash"] or "")
+        if stored_hash and stored_hash != expected_hash:
+            valid = False
+            reason = "corrupt_hash"
+        else:
+            valid, reason = validate_stage_result(actual_stage or str(row["stage"]), result)
+    if valid:
+        cacheable, why = is_cacheable_execution(
+            actual_stage or str(row["stage"]), str(row["engine"] or ""), bool(row["degraded"])
+        )
+        if not cacheable:
+            _emit("invalidate", why, actual_stage, int(row["size_bytes"] or 0))
+            return None
+    if not valid:
+        _emit("corrupt", reason, actual_stage, int(row["size_bytes"] or 0))
+        return None
+    try:
+        meta = json.loads(row["meta_json"] or "{}")
+    except (TypeError, ValueError):
+        meta = {}
+    try:
+        avoided_tokens = int(row["avoided_tokens_est"] or 0)
+    except (IndexError, KeyError, TypeError, ValueError):
+        avoided_tokens = 0
+    return StageCacheEntry(
+        cache_key=cache_key_str,
+        result=result,
+        engine=str(row["engine"] or ""),
+        model=str(row["model"] or ""),
+        prompt_version=str(row["prompt_version"] or ""),
+        degraded=bool(row["degraded"]),
+        fallback_reason=str(row["fallback_reason"] or ""),
+        meta=meta if isinstance(meta, dict) else {},
+        content_hash=str(row["content_hash"] or ""),
+        hash_version=str(row["hash_version"] or ""),
+        stage=str(row["stage"] or ""),
+        stage_version=str(row["stage_version"] or ""),
+        schema_version=str(row["schema_version"] or ""),
+        model_version=str(row["model_version"] or ""),
+        config_hash=str(row["config_hash"] or ""),
+        created_at=str(row["created_at"] or ""),
+        expires_at=str(row["expires_at"]) if row["expires_at"] else None,
+        hit_count=int(row["hit_count"] or 0) + 1,
+        size_bytes=int(row["size_bytes"] or 0),
+        avoided_tokens_est=avoided_tokens,
+    )
+
+
+def mark_cache_hit(
+    conn: sqlite3.Connection,
+    *,
+    key: StageCacheKey | Mapping[str, Any] | None = None,
+    entry: StageCacheEntry | None = None,
+    article_id: str = "",
+    stage: str = "",
+    namespace: str = "",
+    content_hash: str = "",
+    settings: Any = None,
+    now: Any = None,
+    commit: bool = False,
+    duration_ms: int = 0,
+    avoided_tokens_est: int | None = None,
+) -> bool:
+    """Deferred hit counter/association/event write (main writer only)."""
+    components: dict[str, Any] = {}
+    if isinstance(key, StageCacheKey):
+        components = key.as_dict()
+    elif isinstance(key, Mapping):
+        components = dict(key)
+    cache_key_str = str(entry.cache_key if entry is not None else components.get("cache_key") or "")
+    if not cache_key_str:
+        return False
+    actual_stage = str(stage or (entry.stage if entry is not None else components.get("stage") or ""))
+    ns = str(namespace or components.get("namespace") or "news")
+    ch = str(content_hash or (entry.content_hash if entry is not None else components.get("content_hash") or ""))
+    now_s = _iso(now)
+    try:
+        cursor = conn.execute(
+            "UPDATE stage_cache SET hit_count = hit_count + 1, last_hit_at = ?"
+            " WHERE cache_key = ?",
+            (now_s, cache_key_str),
+        )
+        updated = int(getattr(cursor, "rowcount", 0) or 0)
+        # Only link the article when the cache row still exists; a concurrent
+        # TTL/LRU/purge delete can make the UPDATE affect zero rows and the
+        # association table has no FK to clean up dangling references.
+        if article_id and updated > 0:
+            conn.execute(
+                "INSERT OR IGNORE INTO stage_cache_articles"
+                " (cache_key, namespace, article_id, content_hash, linked_at)"
+                " VALUES (?,?,?,?,?)",
+                (cache_key_str, ns, str(article_id), ch, now_s),
+            )
+        if commit:
+            conn.commit()
+    except sqlite3.Error:
+        LOG.debug("stage_cache hit 计数更新失败（忽略）", exc_info=False)
+        try:
+            if commit and conn.in_transaction:
+                conn.rollback()
+        except sqlite3.Error:
+            pass
+    avoided_attempts = 1 if actual_stage in LLM_CACHE_STAGES else 0
+    tokens = (
+        int(avoided_tokens_est)
+        if avoided_tokens_est is not None
+        else int(entry.avoided_tokens_est if entry is not None else 0)
+    )
+    record_cache_event(
+        conn,
+        event="hit",
+        reason="cache_hit",
+        stage=actual_stage,
+        cache_key=cache_key_str,
+        duration_ms=duration_ms,
+        size_bytes=int(entry.size_bytes if entry is not None else 0),
+        now=now,
+        commit=commit,
+        settings=settings,
+        avoided_attempts=avoided_attempts,
+        avoided_tokens=tokens,
+    )
+    return True
+
+
 def lookup_stage_cache(
     conn: sqlite3.Connection,
     cache_key: str | None = None,
@@ -848,6 +1123,8 @@ def lookup_stage_cache(
     record_event: bool = True,
     commit: bool = True,
     expected: Mapping[str, Any] | None = None,
+    read_only: bool = False,
+    events_out: list[dict[str, Any]] | None = None,
 ) -> StageCacheEntry | None:
     """Read-through lookup.  Corrupt/expired rows are removed and treated as miss."""
     started = time.monotonic()
@@ -859,6 +1136,19 @@ def lookup_stage_cache(
     cache_key_str = str(cache_key or components.get("cache_key") or "")
     if not cache_key_str:
         return None
+    if read_only:
+        return _lookup_stage_cache_read_only(
+            conn,
+            cache_key_str,
+            components,
+            stage=stage,
+            namespace=namespace,
+            article_id=article_id,
+            settings=settings,
+            now=now,
+            record_event=record_event,
+            events_out=events_out,
+        )
     if settings is not None and _settings_int(
         settings, "stage_cache_ttl_seconds", CACHE_DEFAULT_TTL_SECONDS
     ) <= 0:
@@ -898,6 +1188,8 @@ def lookup_stage_cache(
                 prompt_version=str(exp.get("prompt_version") or ""),
                 model_version=str(exp.get("model_version") or ""),
                 config_hash=str(exp.get("config_hash") or ""),
+                article_id=str(exp.get("article_id") or article_id or ""),
+                stage_input_hash=str(exp.get("stage_input_hash") or ""),
                 now=now,
             )
         if record_event:
@@ -1041,6 +1333,7 @@ def lookup_stage_cache(
         expires_at=str(row["expires_at"]) if row["expires_at"] else None,
         hit_count=int(row["hit_count"] or 0) + 1,
         size_bytes=int(row["size_bytes"] or 0),
+        avoided_tokens_est=int(row["avoided_tokens_est"] or 0),
     )
 
 
@@ -1144,6 +1437,8 @@ def store_stage_cache(
             config_hash=config_hash,
             hash_version=hash_version,
             namespace=namespace,
+            article_id=str(article_id or ""),
+            stage_input_hash=str(stage_input_hash or ""),
         )
     cacheable, why = is_cacheable_execution(s, str(engine or ""), bool(degraded))
     if not cacheable:
@@ -1351,6 +1646,17 @@ def prune_stage_cache(
         "events_removed": events_removed,
         "query_embedding_entries_removed": query_entries_removed,
     }
+
+
+def enforce_cache_capacity(
+    conn: sqlite3.Connection,
+    *,
+    settings: Any = None,
+    now: Any = None,
+    commit: bool = True,
+) -> int:
+    """Public best-effort TTL/LRU capacity enforcement (used after batch writes)."""
+    return _enforce_capacity(conn, settings=settings, now=now, commit=commit)
 
 
 # --- per-article revoke / privacy deletion

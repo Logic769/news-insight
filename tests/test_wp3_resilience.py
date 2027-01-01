@@ -997,7 +997,7 @@ def test_persistent_circuit_breaker_half_open_single_probe_and_400_no_retry(tmp_
     assert payload["after"] == "closed"
     assert telemetry.provider_status(settings, now=wall + 112.0)["state"] == "closed"
 
-    # 429 honours Retry-After with bounded attempts + jitter.
+    # 429 treats Retry-After as a strict lower bound (bounded attempts, never discounted).
     class Rate429:
         status_code = 429
         headers = {"retry-after": "5"}
@@ -1034,7 +1034,7 @@ def test_persistent_circuit_breaker_half_open_single_probe_and_400_no_retry(tmp_
     assert exc429.value.status == "429"
     assert len(delays) == 2
     for delay in delays:
-        assert 4.0 <= delay <= 6.0
+        assert delay >= 5.0
     statuses = _rows(
         settings,
         "SELECT status FROM llm_attempts WHERE stage='unknown' AND status='429' ORDER BY id",

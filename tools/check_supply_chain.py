@@ -25,7 +25,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib  # type: ignore[no-redef]
 
 MANIFEST_FILENAME = "MODEL_MANIFEST.json"
 MANIFEST_SCHEMA_VERSION = "insight-model-manifest-1"

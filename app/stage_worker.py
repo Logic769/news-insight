@@ -64,7 +64,10 @@ def _classify_unexpected(exc: BaseException) -> StageExecutionError:
         if status == "network_error":
             return StageExecutionError("network", "LLM network error", retryable=True)
         if status == "5xx":
-            return StageExecutionError("server_error", "LLM server error", retryable=True)
+            return StageExecutionError(
+                "server_error", "LLM server error", retryable=True,
+                retry_after_seconds=getattr(exc, "retry_after", None),
+            )
         if status == "parse_failed":
             return StageExecutionError(
                 "schema_invalid", "LLM response schema invalid", retryable=False

@@ -28,6 +28,9 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
+
+from app import analysis_contract
 
 LOG = logging.getLogger("news_insight.telemetry")
 
@@ -647,6 +650,37 @@ def price_attempt(
 
 
 # --- attempt / stage recording --------------------------------------------
+def provider_label(settings: Any) -> str:
+    """Short provider tag for cost ledger: explicit label or base_url host only.
+
+    Never stores API keys, paths, query strings or the full private URL.
+    """
+    explicit = str(getattr(settings, "llm_provider", "") or "").strip()
+    if explicit:
+        clean = explicit.lower()
+        if (
+            1 <= len(clean) <= 64
+            and re.fullmatch(r"[a-z0-9][a-z0-9._-]*", clean)
+            and not clean.startswith(("sk-", "ak-", "ghp_", "xoxb-"))
+            and not any(tok in clean for tok in ("bearer", "token", "secret", "password"))
+        ):
+            return clean
+        # Invalid / secret-looking explicit labels are ignored without logging the value.
+        LOG.warning("LLM_PROVIDER 标签格式不安全，忽略并回退 base_url host")
+    raw = str(getattr(settings, "llm_base_url", "") or "").strip()
+    if not raw:
+        return "unknown"
+    try:
+        parsed = urlsplit(raw if "://" in raw else "//" + raw)
+        host = (parsed.hostname or "").strip().lower()
+    except Exception:
+        host = ""
+    if not host:
+        return "unknown"
+    cleaned = "".join(ch for ch in host if ch.isalnum() or ch in ".-_: ")[:120].strip()
+    return cleaned or "unknown"
+
+
 def record_attempt(
     settings: Any,
     *,
@@ -654,6 +688,8 @@ def record_attempt(
     prompt_version: str = "",
     engine: str = "llm",
     model_version: str | None = None,
+    provider: str = "",
+    operation: str = "",
     attempt: int = 1,
     duration_ms: int = 0,
     status: str,
@@ -691,6 +727,8 @@ def record_attempt(
         "stage": redact_text(stage or "unknown", settings, max_chars=64),
         "engine": redact_text(engine or "llm", settings, max_chars=32),
         "model_version": redact_text(model, settings, max_chars=120),
+        "provider": redact_text(provider or provider_label(settings), settings, max_chars=120),
+        "operation": redact_text(operation or "", settings, max_chars=64),
         "prompt_version": redact_text(prompt_version or "", settings, max_chars=120),
         "attempt": max(1, int(attempt or 1)),
         "duration_ms": max(0, int(duration_ms or 0)),
@@ -2216,7 +2254,7 @@ def _attach_queue_stats(
 
 
 # --- cost report -----------------------------------------------------------
-GROUP_FIELDS = ("date", "job", "stage", "engine", "model")
+GROUP_FIELDS = ("date", "job", "stage", "engine", "model", "provider", "operation")
 
 
 def _row_group_values(row: dict[str, Any], group_by: list[str], *, is_event: bool) -> tuple[str, ...]:
@@ -2232,6 +2270,10 @@ def _row_group_values(row: dict[str, Any], group_by: list[str], *, is_event: boo
             values.append(str(row.get("engine") or ""))
         elif field_name == "model":
             values.append(str(row.get("model_version") or ""))
+        elif field_name == "provider":
+            values.append(str(row.get("provider") or ""))
+        elif field_name == "operation":
+            values.append(str(row.get("operation") or ""))
     _ = is_event
     return tuple(values)
 
@@ -2297,6 +2339,14 @@ def build_cost_report(
         "pricing_versions": {},
         "currencies": [],
         "notes": [],
+        "billing_reconciliation": {
+            "status": "unreconciled",
+            "provider_bill_available": False,
+            "provider_bill_amount": None,
+            "currency": str(load_pricing(settings).get("currency") or ""),
+            "note": "未提供 provider 账单，本报表为内部遥测/估算口径，不能视为已完成账单对账",
+        },
+        "stage_cache": None,
     }
     where = " WHERE created_at >= ?"
     args: list[Any] = [since_str]
@@ -2320,29 +2370,127 @@ def build_cost_report(
         report["available"] = False
         report["notes"].append(f"遥测表不可读或未迁移: {type(exc).__name__}")
         return report
+    if "provider" in fields or "operation" in fields:
+        # Stage events do not carry provider/operation; attribute them from the
+        # attempts of the same execution. (trace_id, job_id, article_ref, stage)
+        # keeps repeated analyses of the same article in different jobs/runs
+        # separate, instead of letting another job's provider mix labels.
+        def _exec_key(row: dict[str, Any]) -> tuple[str, str, str, str]:
+            return (
+                str(row.get("trace_id") or ""),
+                str(row.get("job_id") or ""),
+                str(row.get("article_ref") or ""),
+                str(row.get("stage") or ""),
+            )
+
+        provider_map: dict[tuple[str, str, str, str], set[str]] = defaultdict(set)
+        operation_map: dict[tuple[str, str, str, str], set[str]] = defaultdict(set)
+        legacy_provider: dict[tuple[str, str], set[str]] = defaultdict(set)
+        legacy_operation: dict[tuple[str, str], set[str]] = defaultdict(set)
+        for arow in attempt_rows:
+            ap = _exec_key(arow)
+            lp = (str(arow.get("article_ref") or ""), str(arow.get("stage") or ""))
+            if arow.get("provider"):
+                provider_map[ap].add(str(arow["provider"]))
+                legacy_provider[lp].add(str(arow["provider"]))
+            if arow.get("operation"):
+                operation_map[ap].add(str(arow["operation"]))
+                legacy_operation[lp].add(str(arow["operation"]))
+        for srow in stage_rows:
+            sp = _exec_key(srow)
+            if sp not in provider_map and sp not in operation_map:
+                # Backward compatibility for rows missing execution ids: fall
+                # back to the legacy article/stage key only when unambiguous.
+                lp = (str(srow.get("article_ref") or ""), str(srow.get("stage") or ""))
+                pvals = legacy_provider.get(lp, set())
+                ovals = legacy_operation.get(lp, set())
+            else:
+                pvals = provider_map.get(sp, set())
+                ovals = operation_map.get(sp, set())
+            srow["provider"] = next(iter(pvals)) if len(pvals) == 1 else ""
+            srow["operation"] = next(iter(ovals)) if len(ovals) == 1 else ""
+    try:
+        cache_where = " WHERE kind = 'stage' AND created_at >= ?"
+        # stage_cache_events stores RFC3339 UTC timestamps ("T" separator).
+        # Compare against the same format; the wall-clock since_str with a space
+        # would lexically include boundary-day events before the lower bound.
+        cache_args: list[Any] = [analysis_contract.format_utc(start)]
+        cache_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT event, COUNT(*) AS n, COALESCE(SUM(avoided_attempts),0) AS avoided_attempts,"
+                " COALESCE(SUM(avoided_tokens),0) AS avoided_tokens"
+                " FROM stage_cache_events" + cache_where + " GROUP BY event",
+                tuple(cache_args),
+            ).fetchall()
+        ]
+        by_event = {str(r["event"]): int(r["n"] or 0) for r in cache_rows}
+        hits = by_event.get("hit", 0)
+        miss = by_event.get("miss", 0)
+        report["stage_cache"] = {
+            "hits": hits,
+            "misses": miss,
+            "hit_rate": round(hits / (hits + miss), 4) if (hits + miss) else 0.0,
+            "avoided_provider_attempts_estimate": int(
+                sum(int(r["avoided_attempts"] or 0) for r in cache_rows)
+            ),
+            "avoided_tokens_estimate": int(
+                sum(int(r["avoided_tokens"] or 0) for r in cache_rows)
+            ),
+            "by_event": by_event,
+            "job_filtered": False if job else None,
+        }
+        if job:
+            report["stage_cache"]["note"] = "stage_cache_events 无 job_id，缓存命中为全窗口口径"
+    except sqlite3.Error:
+        report["stage_cache"] = None
+    analyzed_success_articles: int | None = None
+    analyzed_success_basis = "analyzed_articles.analyzed_at window (analysis_state not pending/refreshing)"
+    if job:
+        analyzed_success_basis = "job filter cannot reliably map analyzed_articles"
+    else:
+        try:
+            count_row = conn.execute(
+                "SELECT COUNT(*) FROM analyzed_articles WHERE analyzed_at >= ?"
+                " AND analysis_state NOT IN ('pending','refreshing')",
+                (since_str,),
+            ).fetchone()
+            analyzed_success_articles = int(count_row[0] or 0) if count_row is not None else 0
+        except sqlite3.Error:
+            analyzed_success_articles = None
+    def _new_bucket() -> dict[str, Any]:
+        return {
+            "attempts": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_hit_attempts": 0,
+            "estimated_attempts": 0,
+            "usage_missing_attempts": 0,
+            "priced_attempts": 0,
+            "missing_cost_attempts": 0,
+            "estimated_cost_attempts": 0,
+            "cost_sum": 0.0,
+            "costs_by_currency": defaultdict(float),
+            "pricing_versions": Counter(),
+            "failed_attempts": 0,
+            "cache_tokens": 0,
+            "provider_usage_attempts": 0,
+            "failed_cost_sum": 0.0,
+            "failed_priced_attempts": 0,
+            "failed_missing_cost_attempts": 0,
+            "retry_attempts": 0,
+            "retry_cost_sum": 0.0,
+            "retry_priced_attempts": 0,
+            "retry_missing_cost_attempts": 0,
+            "latencies_ms": [],
+            "success_latencies_ms": [],
+            "article_refs": set(),
+        }
+
     buckets: dict[tuple[str, ...], dict[str, Any]] = {}
     for row in attempt_rows:
         key = _row_group_values(row, fields, is_event=False)
-        bucket = buckets.setdefault(
-            key,
-            {
-                "attempts": 0,
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "cache_hit_attempts": 0,
-                "estimated_attempts": 0,
-                "usage_missing_attempts": 0,
-                "priced_attempts": 0,
-                "missing_cost_attempts": 0,
-                "estimated_cost_attempts": 0,
-                "cost_sum": 0.0,
-                "costs_by_currency": defaultdict(float),
-                "pricing_versions": Counter(),
-                "failed_attempts": 0,
-                "cache_tokens": 0,
-                "provider_usage_attempts": 0,
-            },
-        )
+        bucket = buckets.setdefault(key, _new_bucket())
         bucket["attempts"] += 1
         bucket["input_tokens"] += int(row.get("input_tokens") or 0)
         bucket["output_tokens"] += int(row.get("output_tokens") or 0)
@@ -2350,8 +2498,32 @@ def build_cost_report(
         bucket["estimated_attempts"] += int(row.get("estimated") or 0)
         bucket["usage_missing_attempts"] += int(row.get("usage_missing") or 0)
         bucket["cache_tokens"] += int(row.get("cache_tokens") or 0)
-        if str(row.get("status") or "") != "success":
+        status_s = str(row.get("status") or "")
+        ref_s = str(row.get("article_ref") or "")
+        if ref_s:
+            bucket["article_refs"].add(ref_s)
+        duration = int(row.get("duration_ms") or 0)
+        bucket["latencies_ms"].append(duration)
+        if status_s == "success":
+            bucket["success_latencies_ms"].append(duration)
+        else:
             bucket["failed_attempts"] += 1
+            if row.get("cost") is None:
+                bucket["failed_missing_cost_attempts"] += 1
+            else:
+                bucket["failed_priced_attempts"] += 1
+                bucket["failed_cost_sum"] += float(row["cost"])
+        try:
+            attempt_no = int(row.get("attempt") or 1)
+        except (TypeError, ValueError):
+            attempt_no = 1
+        if attempt_no > 1:
+            bucket["retry_attempts"] += 1
+            if row.get("cost") is None:
+                bucket["retry_missing_cost_attempts"] += 1
+            else:
+                bucket["retry_priced_attempts"] += 1
+                bucket["retry_cost_sum"] += float(row["cost"])
         if not int(row.get("estimated") or 0):
             bucket["provider_usage_attempts"] += 1
         if row.get("cost") is None:
@@ -2369,17 +2541,42 @@ def build_cost_report(
             report["currencies"].append(str(row["currency"]))
     # 成功条数：按分组字段匹配 stage 事件，取非空 article_ref 的去重数。
     group_success: dict[tuple[str, ...], set[str]] = defaultdict(set)
+    group_stage_success: Counter[tuple[str, ...]] = Counter()
+    group_llm_stage_success: Counter[tuple[str, ...]] = Counter()
+    group_cache_stage_success: Counter[tuple[str, ...]] = Counter()
     total_success: set[str] = set()
+    total_stage_success = total_llm_stage_success = total_cache_stage_success = 0
+    all_article_refs: set[str] = set()
+    for row in attempt_rows:
+        ref = str(row.get("article_ref") or "")
+        if ref:
+            all_article_refs.add(ref)
     success_statuses = {"success", "local_inference"}
     for row in stage_rows:
         status = str(row.get("status") or "")
         engine = str(row.get("engine") or "")
         ref = str(row.get("article_ref") or "")
+        if ref:
+            all_article_refs.add(ref)
         if status not in success_statuses or not engine or engine == "none" or not ref:
             continue
         total_success.add(ref)
         key = _row_group_values(row, fields, is_event=True)
         group_success[key].add(ref)
+        group_stage_success[key] += 1
+        total_stage_success += 1
+        if engine == "llm":
+            group_llm_stage_success[key] += 1
+            total_llm_stage_success += 1
+        if engine == "cache":
+            group_cache_stage_success[key] += 1
+            total_cache_stage_success += 1
+    # Cache-hit stage events have no physical attempt, so their group keys do
+    # not exist in buckets yet. Emit report rows with zeroed attempt/cost counts
+    # so cache_hit_stages is visible under default engine-including grouping.
+    for key in group_cache_stage_success:
+        if key not in buckets:
+            buckets[key] = _new_bucket()
     groups: list[dict[str, Any]] = []
     totals_attempts = totals_in = totals_out = 0
     totals_cache = totals_est = totals_missing_usage = 0
@@ -2387,12 +2584,41 @@ def build_cost_report(
     totals_priced = totals_missing_cost = totals_est_cost = 0
     totals_cost = 0.0
     totals_cost_by_currency: defaultdict[str, float] = defaultdict(float)
-    for key in sorted(buckets):
+    totals_failed_cost = 0.0
+    totals_failed_priced = totals_failed_missing_cost = 0
+    totals_retry_attempts = 0
+    totals_retry_cost = 0.0
+    totals_retry_priced = totals_retry_missing_cost = 0
+    totals_latencies: list[int | float] = []
+    totals_success_latencies: list[int | float] = []
+
+    def _cost_for(sum_value: float, priced: int, total: int) -> float | None:
+        if priced:
+            return round(sum_value, 8)
+        return 0.0 if total == 0 else None
+
+    def _per_1000(value: int | float, denominator: int) -> float | None:
+        return round(float(value) / denominator * 1000.0, 2) if denominator else None
+
+    # Attempt-bearing groups keep their historical order first; cache-only
+    # (zero-attempt) groups are appended in deterministic key order.
+    ordered_keys = sorted(buckets, key=lambda k: (buckets[k]["attempts"] == 0, k))
+    for key in ordered_keys:
         bucket = buckets[key]
         attempts = int(bucket["attempts"])
         cost = round(bucket["cost_sum"], 8) if bucket["priced_attempts"] else None
         success_items = len(group_success.get(key, set()))
         per_item = round(cost / success_items, 8) if cost is not None and success_items else None
+        unique_articles = len(set(bucket["article_refs"]) | set(group_success.get(key, set())))
+        stage_success = int(group_stage_success.get(key, 0))
+        stage_llm_success = int(group_llm_stage_success.get(key, 0))
+        stage_cache_success = int(group_cache_stage_success.get(key, 0))
+        group_failed_cost = _cost_for(
+            bucket["failed_cost_sum"], bucket["failed_priced_attempts"], bucket["failed_attempts"]
+        )
+        group_retry_cost = _cost_for(
+            bucket["retry_cost_sum"], bucket["retry_priced_attempts"], bucket["retry_attempts"]
+        )
         row = dict(zip(fields, key, strict=False))
         row.update(
             {
@@ -2404,6 +2630,11 @@ def build_cost_report(
                 "estimated_ratio": round(bucket["estimated_attempts"] / attempts, 4) if attempts else 0.0,
                 "usage_missing_attempts": bucket["usage_missing_attempts"],
                 "failed_attempts": bucket["failed_attempts"],
+                "failed_cost": group_failed_cost,
+                "failed_cost_complete": bucket["failed_missing_cost_attempts"] == 0,
+                "retry_attempts": bucket["retry_attempts"],
+                "retry_cost": group_retry_cost,
+                "retry_cost_complete": bucket["retry_missing_cost_attempts"] == 0,
                 "cache_tokens": bucket["cache_tokens"],
                 "provider_usage_attempts": bucket["provider_usage_attempts"],
                 "priced_attempts": bucket["priced_attempts"],
@@ -2413,7 +2644,21 @@ def build_cost_report(
                 "cost": cost,
                 "cost_complete": bucket["missing_cost_attempts"] == 0 and attempts > 0,
                 "success_items": success_items,
+                "success_articles": success_items,
+                "stage_success_articles": success_items,
+                "unique_articles": unique_articles,
+                "successful_stages": stage_success,
+                "successful_llm_stages": stage_llm_success,
+                "cache_hit_stages": stage_cache_success,
+                "attempts_per_1000_articles": _per_1000(attempts, unique_articles),
+                "successful_stages_per_1000_articles": _per_1000(stage_success, unique_articles),
+                "input_tokens_per_article": round(bucket["input_tokens"] / unique_articles, 2) if unique_articles else None,
+                "output_tokens_per_article": round(bucket["output_tokens"] / unique_articles, 2) if unique_articles else None,
+                "tokens_per_article": round((bucket["input_tokens"] + bucket["output_tokens"]) / unique_articles, 2) if unique_articles else None,
+                "latency_ms": _latency_summary(bucket["latencies_ms"]),
+                "success_latency_ms": _latency_summary(bucket["success_latencies_ms"]),
                 "cost_per_success_item": per_item,
+                "cost_per_stage_success_article": per_item,
                 "pricing_versions": dict(bucket["pricing_versions"]),
                 "cost_by_currency": {
                     cur: round(amount, 8)
@@ -2435,10 +2680,27 @@ def build_cost_report(
         totals_cache_tokens += bucket["cache_tokens"]
         totals_provider_usage += bucket["provider_usage_attempts"]
         totals_cost += bucket["cost_sum"]
+        totals_failed_cost += bucket["failed_cost_sum"]
+        totals_failed_priced += bucket["failed_priced_attempts"]
+        totals_failed_missing_cost += bucket["failed_missing_cost_attempts"]
+        totals_retry_attempts += bucket["retry_attempts"]
+        totals_retry_cost += bucket["retry_cost_sum"]
+        totals_retry_priced += bucket["retry_priced_attempts"]
+        totals_retry_missing_cost += bucket["retry_missing_cost_attempts"]
+        totals_latencies.extend(bucket["latencies_ms"])
+        totals_success_latencies.extend(bucket["success_latencies_ms"])
         for cur, amount in bucket["costs_by_currency"].items():
             totals_cost_by_currency[cur] += amount
     total_cost = round(totals_cost, 8) if totals_priced else None
     total_success_items = len(total_success)
+    total_unique_articles = len(all_article_refs)
+    totals_failed_cost_value = _cost_for(totals_failed_cost, totals_failed_priced, totals_failed)
+    totals_retry_cost_value = _cost_for(totals_retry_cost, totals_retry_priced, totals_retry_attempts)
+    total_tokens = totals_in + totals_out
+    cache_stats_payload: dict[str, Any] = {}
+    raw_cache_stats = report.get("stage_cache")
+    if isinstance(raw_cache_stats, dict):
+        cache_stats_payload = raw_cache_stats
     report["groups"] = groups
     report["totals"] = {
         "attempts": totals_attempts,
@@ -2451,6 +2713,11 @@ def build_cost_report(
         "usage_missing_attempts": totals_missing_usage,
         "provider_usage_attempts": totals_provider_usage,
         "failed_attempts": totals_failed,
+        "failed_cost": totals_failed_cost_value,
+        "failed_cost_complete": totals_failed_missing_cost == 0,
+        "retry_attempts": totals_retry_attempts,
+        "retry_cost": totals_retry_cost_value,
+        "retry_cost_complete": totals_retry_missing_cost == 0,
         "priced_attempts": totals_priced,
         "missing_cost_attempts": totals_missing_cost,
         "missing_cost_ratio": round(totals_missing_cost / totals_attempts, 4) if totals_attempts else 0.0,
@@ -2463,12 +2730,57 @@ def build_cost_report(
         "pricing_versions": dict(report["pricing_versions"]),
         "cost_complete": totals_attempts > 0 and totals_missing_cost == 0,
         "success_items": total_success_items,
+        "success_articles": total_success_items,
+        "stage_success_articles": total_success_items,
+        "analyzed_success_articles": analyzed_success_articles,
+        "analyzed_success_articles_basis": analyzed_success_basis,
+        "unique_articles": total_unique_articles,
+        "successful_stages": total_stage_success,
+        "successful_llm_stages": total_llm_stage_success,
+        "cache_hit_stages": total_cache_stage_success,
+        "attempts_per_1000_articles": _per_1000(totals_attempts, total_unique_articles),
+        "successful_stages_per_1000_articles": _per_1000(total_stage_success, total_unique_articles),
+        "input_tokens_per_article": round(totals_in / total_unique_articles, 2) if total_unique_articles else None,
+        "output_tokens_per_article": round(totals_out / total_unique_articles, 2) if total_unique_articles else None,
+        "tokens_per_article": round(total_tokens / total_unique_articles, 2) if total_unique_articles else None,
+        "tokens_per_success_article": round(total_tokens / total_success_items, 2) if total_success_items else None,
+        "latency_ms": _latency_summary(totals_latencies),
+        "success_latency_ms": _latency_summary(totals_success_latencies),
+        "failed_cost_per_1000_articles": (
+            round(totals_failed_cost_value / total_unique_articles * 1000.0, 8)
+            if totals_failed_cost_value is not None and total_unique_articles
+            else None
+        ),
+        "retry_cost_per_1000_articles": (
+            round(totals_retry_cost_value / total_unique_articles * 1000.0, 8)
+            if totals_retry_cost_value is not None and total_unique_articles
+            else None
+        ),
+        "stage_cache_hits": int(cache_stats_payload.get("hits") or 0),
+        "stage_cache_hit_rate": cache_stats_payload.get("hit_rate"),
+        "stage_cache_avoided_provider_attempts": int(
+            cache_stats_payload.get("avoided_provider_attempts_estimate") or 0
+        ),
+        "stage_cache_avoided_tokens_estimate": int(
+            cache_stats_payload.get("avoided_tokens_estimate") or 0
+        ),
         "cost_per_success_item": round(total_cost / total_success_items, 8) if total_cost is not None and total_success_items else None,
+        "cost_per_stage_success_article": round(total_cost / total_success_items, 8) if total_cost is not None and total_success_items else None,
+        "cost_per_success_article": (
+            round(total_cost / analyzed_success_articles, 8)
+            if total_cost is not None and analyzed_success_articles
+            else None
+        ),
         "usage_quality": {
             "provider_usage_attempts": totals_provider_usage,
             "estimated_attempts": totals_est,
             "usage_missing_attempts": totals_missing_usage,
             "failed_attempts": totals_failed,
+            "failed_priced_attempts": totals_failed_priced,
+            "failed_missing_cost_attempts": totals_failed_missing_cost,
+            "retry_attempts": totals_retry_attempts,
+            "retry_priced_attempts": totals_retry_priced,
+            "retry_missing_cost_attempts": totals_retry_missing_cost,
             "cache_hit_attempts": totals_cache,
             "cache_tokens": totals_cache_tokens,
         },
@@ -2489,7 +2801,14 @@ def build_cost_report(
         report["notes"].append(
             f"{totals_failed} 次物理 attempt 失败（status != success），已计入 tokens/cost（含估算）"
         )
-    report["notes"].append("success_items 口径：匹配分组条件的逻辑 stage 事件中状态为 success/local_inference 的非空 article_ref 去重数")
+    report["notes"].append(
+        "success_items/stage_success_articles（兼容别名 success_articles）口径：逻辑 stage 事件 status=success/local_inference 且非空 article_ref 去重数，是 stage 级成功文章而非落库完成分析文章"
+    )
+    report["notes"].append(
+        "analyzed_success_articles 口径：analyzed_articles 中 analyzed_at 在时间窗内且 analysis_state 非 pending/refreshing 的文章数（job 过滤时无法可靠映射则为 null）；cost_per_success_article 使用该分母"
+    )
+    report["notes"].append("unique_articles 口径：时间窗内 llm_attempts 与 llm_stage_events 中非空 article_ref 去重数；per-1000 与 per-article 指标以此为分母")
+    report["notes"].append("billing_reconciliation.status=unreconciled：未提供 provider 真实账单，费用为内部遥测/价格表/字符估算口径，仅供对账准备，不代表账单已核验")
     return report
 
 

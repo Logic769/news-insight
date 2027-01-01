@@ -71,6 +71,25 @@ def _rows(settings, sql: str, params=()):
         conn.close()
 
 
+def _reset_for_rerun(settings, article_id: str):
+    """Requeue the same article/content so per-article stage cache hits can be exercised."""
+    conn = db.connect(settings.db_path)
+    try:
+        conn.execute(
+            "DELETE FROM analysis_stage_results WHERE stage_key IN"
+            " (SELECT stage_key FROM analysis_stage_runs WHERE namespace='news' AND article_id=?)",
+            (article_id,),
+        )
+        conn.execute(
+            "DELETE FROM analysis_stage_runs WHERE namespace='news' AND article_id=?",
+            (article_id,),
+        )
+        conn.execute("DELETE FROM analyzed_articles WHERE article_id=?", (article_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 class FakeLLM:
     DEFAULT_RESPONSES = {
         "classify": {
@@ -163,6 +182,8 @@ def test_cache_key_changes_for_every_semantic_component():
     baseline = stage_cache.build_stage_cache_key(**base)
     assert baseline == stage_cache.build_stage_cache_key(**base)
     mutations = {
+        "article_id": "a" * 32,
+        "stage_input_hash": "sha256:" + "e" * 64,
         "content_hash": "sha256:" + "b" * 64,
         "stage": "extract",
         "stage_version": "tags-v1;2",
@@ -174,6 +195,8 @@ def test_cache_key_changes_for_every_semantic_component():
         "namespace": "other-ns",
     }
     seen = {baseline}
+    assert baseline != stage_cache.build_stage_cache_key(**{**base, "article_id": "b" * 32})
+    assert baseline != stage_cache.build_stage_cache_key(**{**base, "input_hash": "sha256:" + "f" * 64})
     for key, value in mutations.items():
         changed = dict(base)
         changed[key] = value
@@ -436,30 +459,38 @@ def test_worker_stage_cache_hit_zero_provider_calls_and_invalidation(tmp_path):
     assert rt1.calls == 1
     rows = _rows(settings, "SELECT stage FROM stage_cache ORDER BY stage")
     assert {r["stage"] for r in rows} == {"classify", "extract", "normalize", "relevance", "tags", "value"}
-    # Same content, different article id: pure content stage cache hits -> zero LLM calls.
+    # Same article/content rerun: article-scoped stage cache hits -> zero LLM calls.
     art_b = _article("b" * 32)
-    _ingest(settings, art_b, event_id="e-b")
+    _reset_for_rerun(settings, "a" * 32)
+    _ingest(settings, art_a, event_id="e-a-rerun")
     llm2, rt2 = FakeLLM(settings), FakeRuntime()
     summary2 = _pool(settings, llm2, rt2).run_once()
     assert summary2["succeeded"] == 7
     assert llm2.calls == [], llm2.calls
-    assert rt2.calls == 1  # embedding is per-article and reused separately
+    assert rt2.calls == 0  # same article's existing embedding row is reused
     stage_rows_b = _rows(
         settings,
         "SELECT stage, engine FROM analysis_stage_runs WHERE article_id=? ORDER BY stage",
-        ("b" * 32,),
+        ("a" * 32,),
     )
     by_stage = {r["stage"]: r["engine"] for r in stage_rows_b}
     for stage in ("normalize", "classify", "relevance", "tags", "extract", "value"):
         assert by_stage[stage] == "cache", (stage, by_stage)
+    # Different article id with identical content must NOT share article-scoped cache.
+    _ingest(settings, art_b, event_id="e-b")
+    llm_b, rt_b = FakeLLM(settings), FakeRuntime()
+    _pool(settings, llm_b, rt_b).run_once()
+    assert sorted(llm_b.calls) == ["classify", "extract", "relevance", "tags", "value"]
     # Provider model change invalidates every LLM stage cache key.
     settings_model = replace(settings, llm_model="other-model")
-    _ingest(settings_model, _article("c" * 32), event_id="e-c")
+    _reset_for_rerun(settings_model, "a" * 32)
+    _ingest(settings_model, art_a, event_id="e-a-model")
     llm3, rt3 = FakeLLM(settings_model), FakeRuntime()
     _pool(settings_model, llm3, rt3).run_once()
     assert sorted(llm3.calls) == ["classify", "extract", "relevance", "tags", "value"]
     # Content change invalidates too.
-    changed = _article("d" * 32, content="完全不同的正文 补贴 100 万元", raw_content="完全不同的正文 补贴 100 万元")
+    changed = _article("a" * 32, content="完全不同的正文 补贴 100 万元", raw_content="完全不同的正文 补贴 100 万元")
+    _reset_for_rerun(settings, "a" * 32)
     _ingest(settings, changed, event_id="e-d")
     llm4, rt4 = FakeLLM(settings), FakeRuntime()
     _pool(settings, llm4, rt4).run_once()
@@ -483,7 +514,8 @@ def test_worker_cache_corrupt_and_full_falls_back_to_normal_execution(tmp_path):
         conn.commit()
     finally:
         conn.close()
-    _ingest(settings, _article("b" * 32), event_id="e-b")
+    _reset_for_rerun(settings, "a" * 32)
+    _ingest(settings, _article("a" * 32), event_id="e-a-rerun")
     llm2, rt2 = FakeLLM(settings), FakeRuntime()
     summary = _pool(settings, llm2, rt2).run_once()
     assert summary["succeeded"] == 7
@@ -503,7 +535,8 @@ def test_worker_cache_corrupt_and_full_falls_back_to_normal_execution(tmp_path):
 
     sc_mod.store_stage_cache = boom
     try:
-        _ingest(settings, _article("c" * 32, content="缓存写入失败回退正文", raw_content="缓存写入失败回退正文"), event_id="e-c")
+        _reset_for_rerun(settings, "a" * 32)
+        _ingest(settings, _article("a" * 32, content="缓存写入失败回退正文", raw_content="缓存写入失败回退正文"), event_id="e-c")
         llm3, rt3 = FakeLLM(settings), FakeRuntime()
         summary3 = _pool(settings, llm3, rt3).run_once()
         assert summary3["succeeded"] == 7
@@ -678,32 +711,38 @@ def test_degraded_fallback_results_are_not_cached_and_provider_recovery_retries(
     stages_a = {r["stage"]: r for r in _rows(settings, "SELECT * FROM analysis_stage_runs WHERE article_id=?", ("a" * 32,))}
     assert stages_a["classify"]["engine"] == "rules"
     assert stages_a["classify"]["degraded"] == 1
-    # Provider recovers: same content new article must call LLM again (not hit cache).
-    _ingest(settings, _article("b" * 32), event_id="e-deg-2")
+    # Provider recovers: same article must call LLM again (degraded result was not cached).
+    _reset_for_rerun(settings, "a" * 32)
+    _ingest(settings, _article("a" * 32), event_id="e-deg-2")
     healthy_llm, healthy_rt = FakeLLM(settings), FakeRuntime()
     pool2 = _pool(settings, healthy_llm, healthy_rt)
     summary2 = pool2.run_once()
     assert summary2["succeeded"] == 7
     assert sorted(healthy_llm.calls) == ["classify", "extract", "relevance", "tags", "value"]
-    assert healthy_rt.calls == 1
+    assert healthy_rt.calls == 0  # embedding for the same article already exists
     cached2 = _rows(settings, "SELECT stage, engine, degraded FROM stage_cache")
     llm_cached = {r["stage"] for r in cached2 if r["engine"] == "llm"}
     assert {"classify", "relevance", "tags", "extract", "value"} <= llm_cached
     assert all(r["degraded"] == 0 for r in cached2)
-    # Now primary LLM results may be cached: third same-content article is zero-call.
-    _ingest(settings, _article("c" * 32), event_id="e-deg-3")
+    # Now primary LLM results may be cached: same-article rerun is zero-call.
+    _reset_for_rerun(settings, "a" * 32)
+    _ingest(settings, _article("a" * 32), event_id="e-deg-3")
     healthy_llm2, healthy_rt2 = FakeLLM(settings), FakeRuntime()
     pool3 = _pool(settings, healthy_llm2, healthy_rt2)
     pool3.run_once()
     assert healthy_llm2.calls == []
     stages_c = {
         r["stage"]: r
-        for r in _rows(settings, "SELECT * FROM analysis_stage_runs WHERE article_id=?", ("c" * 32,))
+            for r in _rows(settings, "SELECT * FROM analysis_stage_runs WHERE article_id=?", ("a" * 32,))
     }
     for stage in ("classify", "relevance", "tags", "extract", "value"):
         assert stages_c[stage]["engine"] == "cache"
         assert stages_c[stage]["degraded"] == 0
-    events = _rows(settings, "SELECT stage, engine, cache_hit, status FROM llm_stage_events WHERE engine='cache'")
+    events = _rows(
+        settings,
+        "SELECT stage, engine, cache_hit, status FROM llm_stage_events"
+        " WHERE engine='cache' AND stage IN ('classify','relevance','tags','extract','value')",
+    )
     assert events and all(int(r["cache_hit"]) == 1 for r in events), events
     assert all(r["status"] == "success" for r in events)
     report = stage_cache.cache_stats(db.connect(settings.db_path), settings=settings, hours=24)
@@ -1001,8 +1040,9 @@ def test_stage_cache_savings_by_stage_and_evidence_span_persisted(tmp_path):
     body = art["content"]
     assert 0 <= span["start"] < span["end"] <= len(body)
     assert body[span["start"]:span["end"]] == str(deadline["raw_text"])
-    # Same content, different article id: all LLM stages hit cache (no provider call).
-    _ingest(settings, _article("b" * 32), event_id="e-b")
+    # Same article/content rerun: all LLM stages hit cache (no provider call).
+    _reset_for_rerun(settings, "a" * 32)
+    _ingest(settings, _article("a" * 32), event_id="e-a-rerun")
     llm2, rt2 = FakeLLM(settings), FakeRuntime()
     _pool(settings, llm2, rt2).run_once()
     assert llm2.calls == []
@@ -1197,7 +1237,8 @@ def test_worker_prompt_change_misses_cache_end_to_end(tmp_path, monkeypatch):
     # Prompt version bump changes stage version + cache key -> worker must re-run
     # affected stages even for identical content.
     monkeypatch.setattr(tagging, "TAGGING_PROMPT_VERSION", "tags-prompt-v2-e2e")
-    _ingest(settings, _article("b" * 32), event_id="e-b")
+    _reset_for_rerun(settings, "a" * 32)
+    _ingest(settings, _article("a" * 32), event_id="e-a-prompt")
     llm2 = FakeLLM(settings)
     _pool(settings, llm2, FakeRuntime()).run_once()
     assert "tags" in llm2.calls
@@ -1206,7 +1247,7 @@ def test_worker_prompt_change_misses_cache_end_to_end(tmp_path, monkeypatch):
     stage_rows = _rows(
         settings,
         "SELECT stage, engine FROM analysis_stage_runs WHERE article_id=? ORDER BY stage",
-        ("b" * 32,),
+        ("a" * 32,),
     )
     by_stage = {r["stage"]: r["engine"] for r in stage_rows}
     assert by_stage["tags"] == "llm"

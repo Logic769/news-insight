@@ -25,6 +25,9 @@ import math
 import re
 import sqlite3
 import sys
+import threading
+import time
+import weakref
 from array import array
 from collections.abc import Iterator, Sequence
 from typing import Any
@@ -34,7 +37,7 @@ try:  # numpy 是必需依赖；保留无 NumPy 的安全回退（纯 Python 余
 except ImportError:  # pragma: no cover - exercised via monkeypatch in tests
     np = None  # type: ignore[assignment]
 
-from app import analysis_contract, db, query_cache
+from app import analysis_contract, db, query_cache, search_config
 from app import search as search_mod
 from app.tagging import TagDef
 
@@ -42,6 +45,151 @@ LOG = logging.getLogger("news_insight.search_semantic")
 
 # 语义候选向量分块扫描大小：限制单次矩阵乘法的峰值内存，同时避免逐行 Python 循环。
 _SEMANTIC_SCAN_CHUNK = 1024
+
+
+class _RerankFlight:
+    """Per-call result slot so a concurrent later job cannot clear an earlier result."""
+
+    def __init__(self) -> None:
+        self.done = False
+        self.result: Any = None
+        self.error: BaseException | None = None
+
+
+class _BoundedRerankRunner:
+    """One in-flight rerank call per runtime with a caller-side budget.
+
+    Python/ONNX inference cannot be cancelled safely, so a timed-out call keeps
+    running in its single daemon worker until the model returns. No second worker
+    is started while it is busy (callers wait at most their own budget, then get
+    a bounded fallback); this prevents unbounded thread/queue growth on repeated
+    slow calls. Each call owns a private flight, so a result is never dropped or
+    delivered to another caller when the next job starts.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition(threading.Lock())
+        self._busy = False
+
+    def _work(
+        self,
+        flight: _RerankFlight,
+        fn: Any,
+        query: str,
+        docs: list[str],
+    ) -> None:
+        result: Any = None
+        error: BaseException | None = None
+        try:
+            result = fn(query, docs)
+        except BaseException as exc:  # never leave waiters blocked on a bad runtime
+            error = exc
+        with self._cond:
+            flight.result = result if error is None else None
+            flight.error = error
+            flight.done = True
+            self._busy = False
+            self._cond.notify_all()
+
+    def run(
+        self, fn: Any, query: str, docs: list[str], timeout_seconds: float
+    ) -> tuple[str, Any]:
+        deadline = time.monotonic() + timeout_seconds
+        with self._cond:
+            while self._busy:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return "rerank_busy", None
+                self._cond.wait(remaining)
+            if time.monotonic() >= deadline:
+                return "rerank_busy", None
+            flight = _RerankFlight()
+            self._busy = True
+            worker = threading.Thread(
+                target=self._work,
+                args=(flight, fn, query, list(docs)),
+                name="news-insight-rerank",
+                daemon=True,
+            )
+            try:
+                worker.start()
+            except BaseException as exc:
+                self._busy = False
+                self._cond.notify_all()
+                return "error", exc
+            remaining = deadline - time.monotonic()
+            while not flight.done and remaining > 0:
+                self._cond.wait(remaining)
+                remaining = deadline - time.monotonic()
+            if not flight.done:
+                return "rerank_timeout", None
+            if flight.error is not None:
+                return "error", flight.error
+            return "ok", flight.result
+
+
+_RERANK_RUNNERS: weakref.WeakKeyDictionary[Any, _BoundedRerankRunner] = (
+    weakref.WeakKeyDictionary()
+)
+_RERANK_RUNNERS_FALLBACK: dict[int, _BoundedRerankRunner] = {}
+_RERANK_RUNNERS_FALLBACK_MAX = 64
+_RERANK_RUNNERS_LOCK = threading.Lock()
+
+
+def _get_rerank_runner(runtime: Any) -> _BoundedRerankRunner:
+    with _RERANK_RUNNERS_LOCK:
+        try:
+            runner = _RERANK_RUNNERS.get(runtime)
+            if runner is None:
+                runner = _BoundedRerankRunner()
+                _RERANK_RUNNERS[runtime] = runner
+            return runner
+        except TypeError:
+            key = id(runtime)
+            runner = _RERANK_RUNNERS_FALLBACK.get(key)
+            if runner is None:
+                if len(_RERANK_RUNNERS_FALLBACK) >= _RERANK_RUNNERS_FALLBACK_MAX:
+                    _RERANK_RUNNERS_FALLBACK.pop(next(iter(_RERANK_RUNNERS_FALLBACK)))
+                runner = _BoundedRerankRunner()
+                _RERANK_RUNNERS_FALLBACK[key] = runner
+            return runner
+
+
+def _run_rerank_bounded(
+    runtime: Any, query: str, docs: list[str], timeout_seconds: float
+) -> tuple[list[float] | None, str]:
+    """Run runtime.rerank within a bounded budget; never raise out of this helper."""
+    try:
+        runner = _get_rerank_runner(runtime)
+        status, payload = runner.run(lambda q, d: runtime.rerank(q, d), query, docs, timeout_seconds)
+    except Exception:
+        LOG.warning("语义检索重排执行器失败，降级为纯向量分", exc_info=True)
+        return None, "rerank_error"
+    if status == "ok":
+        try:
+            scores = [float(score) for score in payload]
+        except Exception:
+            LOG.warning("语义检索重排返回非数值，降级为纯向量分")
+            return None, "rerank_error"
+        if len(scores) != len(docs):
+            LOG.warning(
+                "语义检索重排返回 %d 个分数，期望 %d 个，降级为纯向量分",
+                len(scores),
+                len(docs),
+            )
+            return None, "rerank_score_mismatch"
+        return scores, ""
+    if status == "rerank_busy":
+        LOG.warning("语义检索重排等待预算耗尽（上一重排仍未结束），降级为纯向量分")
+        return None, "rerank_busy"
+    if status == "rerank_timeout":
+        LOG.warning("语义检索重排超时（锁等待或推理超过预算），降级为纯向量分")
+        return None, "rerank_timeout"
+    LOG.warning(
+        "语义检索重排失败，降级为纯向量分: %s",
+        type(payload).__name__ if payload is not None else "unknown",
+    )
+    return None, "rerank_error"
 
 _SEMANTIC_ITEM_SQL = (
     "SELECT a.article_id, a.source, a.url, a.title, a.published_at, a.published_at_utc,"
@@ -420,6 +568,9 @@ def search_semantic(
     rerank_doc_chars: int = 300,
     rerank_min_score: float = 0.2,
     rerank_enabled: bool = True,
+    candidate_k: int = 0,
+    rerank_k: int = 0,
+    rerank_timeout_seconds: float = search_config.DEFAULT_RERANK_TIMEOUT_SECONDS,
     hybrid: bool = False,
     keyword_top: int = 10,
     query_cache_enabled: bool = True,
@@ -436,6 +587,13 @@ def search_semantic(
     if sort not in db.SEARCH_SORTS:
         raise ValueError(f"未知排序: {sort}")
     query = search_mod.resolve_query(raw_query, tags)
+    k_candidate, k_rerank = search_config.resolve_top_k(
+        per_category=per_category,
+        rerank_max_per_category=rerank_max_per_category,
+        candidate_k=candidate_k,
+        rerank_k=rerank_k,
+    )
+    rerank_timeout = search_config.normalize_rerank_timeout(rerank_timeout_seconds)
 
     mode_name = "hybrid" if hybrid else "semantic"
     coverage = db.embedding_coverage_summary(conn, model=embedding_model)
@@ -453,10 +611,18 @@ def search_semantic(
         keyword_truncated: bool = False,
         keyword_complement: int = 0,
         keyword_complement_truncated: bool = False,
+        rerank_fallback_reason: str = "",
+        rerank_candidates: int = 0,
     ) -> dict[str, Any]:
         block: dict[str, Any] = {
             "embedding_model": embedding_model,
             "reranked": reranked,
+            "rerank_applied": bool(reranked),
+            "rerank_fallback_reason": rerank_fallback_reason,
+            "rerank_candidates": rerank_candidates,
+            "rerank_timeout_seconds": rerank_timeout,
+            "candidate_k": k_candidate,
+            "rerank_k": k_rerank,
             "rerank_model": rerank_model or None,
             "candidates": candidates,
             "candidates_truncated": candidates_truncated,
@@ -486,7 +652,7 @@ def search_semantic(
             "semantic_status": "ok",
             "fallback_reason": "",
             "fallback_message": "",
-            "semantic": _sem_block(False, 0),
+            "semantic": _sem_block(False, 0, rerank_fallback_reason="empty_query"),
         }
 
     # 正常路径直接复用上面的 coverage 统计；只有「有向量行但没有对应 analyzed 行」
@@ -528,7 +694,6 @@ def search_semantic(
         namespace=analysis_contract.configured_namespace(),
     )
     qdim, qvec = _normalize_query_vector(query_vector)
-    k = max(0, min(int(per_category), int(rerank_max_per_category)))
 
     # 只扫描排序必需的数据（article_id/category/vector），按固定大小分块做矩阵乘；
     # 每类只保留 top-K 堆，避免把全量候选元数据与向量同时读进 Python 内存。
@@ -551,37 +716,41 @@ def search_semantic(
                 counts[cat] = 0
                 heaps[cat] = []
             counts[cat] += 1
-            if k > 0:
+            if k_candidate > 0:
                 key = (float(cosine), aid)
                 heap = heaps[cat]
-                if len(heap) < k:
+                if len(heap) < k_candidate:
                     heapq.heappush(heap, key)
                 elif key > heap[0]:
                     heapq.heapreplace(heap, key)
 
     truncated = False
-    semantic_truncated = False
-    chosen_pairs: list[tuple[Any, float]] = []
+    chosen_entries: list[tuple[Any, float, int]] = []
     for cat in category_seq:
         heap = heaps[cat]
-        if len(heap) < counts[cat]:
-            truncated = True
-            semantic_truncated = True
         chosen = sorted(heap, key=lambda pair: (pair[0], pair[1]), reverse=True)
-        for cosine_value, aid in chosen:
-            chosen_pairs.append((aid, float(cosine_value)))
-    meta_by_id = _load_item_metadata(conn, [str(aid) for aid, _ in chosen_pairs]) if chosen_pairs else {}
+        for rank_in_category, (cosine_value, aid) in enumerate(chosen):
+            chosen_entries.append((aid, float(cosine_value), rank_in_category))
+    meta_by_id = (
+        _load_item_metadata(conn, [str(aid) for aid, _, _ in chosen_entries])
+        if chosen_entries
+        else {}
+    )
     selected: list[dict[str, Any]] = []
-    for aid, cosine in chosen_pairs:
+    for aid, cosine, rank_in_category in chosen_entries:
         item = meta_by_id.get(str(aid))
         if item is None:
             continue
         item["_cosine"] = cosine
         item["_retrieval"] = "semantic"
+        item["_sem_rank"] = rank_in_category
         selected.append(item)
     # 此时 selected 只含语义候选（元数据 + cosine）；先记下它们，等 hybrid 并集
     # 完成后只对入选文章批量补正文/归一列。关键词侧候选自带 body，不需要补。
     semantic_selected = list(selected)
+    selected_by_id: dict[str, dict[str, Any]] = {
+        str(x["article_id"]): x for x in selected
+    }
     keyword_added = 0
     keyword_truncated = False
     keyword_complement = 0
@@ -613,6 +782,17 @@ def search_semantic(
                 it["article_id"],
             )
         )
+        # Keep keyword provenance for rerank-budget allocation only: exact
+        # keyword matches must remain eligible for a rerank slot even when their
+        # cosine rank falls outside the rerank budget. This marker never changes
+        # a vector candidate's non-rerank score or threshold.
+        for it in kw_items:
+            existing = selected_by_id.get(str(it["article_id"]))
+            if existing is not None and not existing.get("_keyword_hit"):
+                existing["_keyword_hit"] = True
+                existing["_keyword_score"] = float(
+                    (it.get("relevance") or {}).get("score", 0.0)
+                )
         seen_ids = {x["article_id"] for x in selected}
         keyword_cut = False
         for it in kw_items:
@@ -628,7 +808,10 @@ def search_semantic(
             x["body_norm"] = None
             x["_cosine"] = None
             x["_retrieval"] = "keyword"
+            x["_keyword_hit"] = True
+            x["_keyword_score"] = float((it.get("relevance") or {}).get("score", 0.0))
             selected.append(x)
+            selected_by_id[str(aid)] = x
             seen_ids.add(aid)
             keyword_added += 1
         if keyword_cut:
@@ -671,6 +854,15 @@ def search_semantic(
                 it["article_id"],
             )
         )
+        # Provenance marker for the rerank budget only; non-rerank scoring below
+        # still uses pure cosine for existing vector candidates regardless.
+        for it in kw_items:
+            existing = selected_by_id.get(str(it["article_id"]))
+            if existing is not None and not existing.get("_keyword_hit"):
+                existing["_keyword_hit"] = True
+                existing["_keyword_score"] = float(
+                    (it.get("relevance") or {}).get("score", 0.0)
+                )
         seen_ids = {x["article_id"] for x in selected}
         kw_candidates = [it for it in kw_items if it["article_id"] not in seen_ids]
         embedded_ids: set[str] = set()
@@ -698,8 +890,10 @@ def search_semantic(
             x["body_norm"] = None
             x["_cosine"] = None
             x["_retrieval"] = "keyword_complement"
+            x["_keyword_hit"] = True
             x["_keyword_score"] = float((it.get("relevance") or {}).get("score", 0.0))
             selected.append(x)
+            selected_by_id[str(aid)] = x
             seen_ids.add(aid)
             keyword_complement += 1
         keyword_groups_truncated = any(
@@ -721,51 +915,151 @@ def search_semantic(
             x["body_norm"] = payload.get("body_norm")
 
     reranked = False
-    if (
-        k > 0
-        and selected
-        and rerank_enabled
-        and callable(getattr(runtime, "rerank", None))
-        and getattr(runtime, "rerank_available", True)
-    ):
+    rerank_fallback_reason = ""
+    rerank_candidates = 0
+    rerank_pool: list[dict[str, Any]] = []
+    rerank_pool_ids: set[int] = set()
+    enforce_merged_budget = (
+        search_config.normalize_k(candidate_k, maximum=search_config.MAX_CANDIDATE_K) > 0
+        or search_config.normalize_k(rerank_k, maximum=search_config.MAX_RERANK_K) > 0
+        or k_candidate > k_rerank
+    )
+    scoring_pool = selected
+    rerank_fn = getattr(runtime, "rerank", None)
+    if not rerank_enabled:
+        rerank_fallback_reason = "rerank_disabled"
+    elif not callable(rerank_fn) or not getattr(runtime, "rerank_available", True):
+        rerank_fallback_reason = "rerank_unavailable"
+    elif k_rerank <= 0 or not selected:
+        rerank_fallback_reason = "no_candidates"
+    else:
+        if enforce_merged_budget:
+            # Explicit rerank quota covers the merged semantic+keyword pool. Exact
+            # keyword hits get priority for the per-category slots (widening the
+            # cosine candidate pool must not push them out of rerank); remaining
+            # slots go to the top semantic candidates by stable cosine rank.
+            by_category: dict[str, list[dict[str, Any]]] = {}
+            for item in selected:
+                by_category.setdefault(str(item.get("category") or ""), []).append(item)
+            chosen_ids: set[int] = set()
+            for items in by_category.values():
+                kw_hits = [x for x in items if x.get("_keyword_hit")]
+                kw_hits.sort(
+                    key=lambda x: (
+                        -float(x.get("_keyword_score") or 0.0),
+                        int(x.get("_sem_rank", 1 << 30)),
+                        str(x.get("article_id") or ""),
+                    )
+                )
+                sem_ranked = [
+                    x
+                    for x in items
+                    if not x.get("_keyword_hit")
+                    and str(x.get("_retrieval") or "semantic") == "semantic"
+                    and int(x.get("_sem_rank", 0)) < k_rerank
+                ]
+                sem_ranked.sort(
+                    key=lambda x: (
+                        int(x.get("_sem_rank", 0)),
+                        str(x.get("article_id") or ""),
+                    )
+                )
+                for item in (kw_hits + sem_ranked)[:k_rerank]:
+                    chosen_ids.add(id(item))
+            rerank_pool = [x for x in selected if id(x) in chosen_ids]
+        else:
+            # Legacy auto-k path: keep the historical pool composition, but a
+            # semantic candidate that is also a keyword hit stays rerank-eligible
+            # even when its cosine rank is outside the rerank budget.
+            rerank_pool = [
+                x for x in selected
+                if str(x.get("_retrieval") or "semantic") != "semantic"
+                or int(x.get("_sem_rank", 0)) < k_rerank
+                or bool(x.get("_keyword_hit"))
+            ]
+        rerank_pool_ids = {id(x) for x in rerank_pool}
+        rerank_candidates = len(rerank_pool)
         docs = [
             _rerank_doc(x.get("title") or "", x.get("body"), doc_chars=rerank_doc_chars)
-            for x in selected
+            for x in rerank_pool
         ]
-        try:
-            scores = [float(s) for s in runtime.rerank(raw_query, docs)]
-            if len(scores) != len(selected):
-                raise ValueError(f"rerank 返回 {len(scores)} 个分数，期望 {len(selected)}")
-            for x, score in zip(selected, scores, strict=True):
+        scores, failure_reason = _run_rerank_bounded(
+            runtime, raw_query, docs, rerank_timeout
+        )
+        if scores is not None:
+            for x, score in zip(rerank_pool, scores, strict=True):
                 x["_rerank_score"] = score
             reranked = True
-        except Exception:
-            LOG.warning("语义检索重排失败，降级为纯向量分", exc_info=True)
-            reranked = False
+            if enforce_merged_budget:
+                # Budget-eligible items that did not receive a rerank slot stay in
+                # recall and are scored through their non-rerank path instead of
+                # being dropped.
+                scoring_pool = [
+                    x for x in selected
+                    if id(x) in rerank_pool_ids
+                    or bool(x.get("_keyword_hit"))
+                    or (
+                        str(x.get("_retrieval") or "semantic") == "semantic"
+                        and int(x.get("_sem_rank", 0)) < k_rerank
+                    )
+                ]
+            else:
+                scoring_pool = rerank_pool
+        else:
+            rerank_fallback_reason = failure_reason or "rerank_error"
             for x in selected:
                 x.pop("_rerank_score", None)
 
     if hybrid and selected and not reranked:
         raise SemanticSearchUnavailable("hybrid 模式需要可用的重排模型")
 
+    # Truncation is based on candidates actually removed, not on the rerank
+    # slot count: k_rerank only bounds the rerank call pool, while keyword hits
+    # (and semantic candidates within budget) can still enter scoring_pool.
+    semantic_selected_counts: dict[str, int] = {}
+    for x in semantic_selected:
+        cat = str(x.get("category") or "")
+        semantic_selected_counts[cat] = semantic_selected_counts.get(cat, 0) + 1
+    recall_removed_semantic = any(
+        int(count) > semantic_selected_counts.get(str(cat), 0)
+        for cat, count in counts.items()
+    )
+    semantic_selected_ids = {id(x) for x in semantic_selected}
+    scoring_pool_ids = {id(x) for x in scoring_pool}
+    dropped_from_scoring = [x for x in selected if id(x) not in scoring_pool_ids]
+    semantic_scoring_removed = any(
+        id(x) in semantic_selected_ids for x in dropped_from_scoring
+    )
+    semantic_truncated = bool(recall_removed_semantic or semantic_scoring_removed)
+    if semantic_truncated or dropped_from_scoring:
+        truncated = True
+
     passed: list[dict[str, Any]] = []
-    for x in selected:
+    for x in scoring_pool:
         cosine_score = x.get("_cosine")
         semantic_score = _clip01(cosine_score) if cosine_score is not None else None
         retrieval = str(x.get("_retrieval") or "semantic")
-        if reranked:
+        has_rerank = reranked and "_rerank_score" in x
+        if has_rerank:
             rerank_score = _clip01(x["_rerank_score"])
             final_score = rerank_score
         else:
             rerank_score = None
             if semantic_score is not None:
+                # Existing vector candidates always keep the pure cosine score
+                # and threshold, even when also matched by keyword/complement.
                 final_score = semantic_score
-            elif retrieval == "keyword_complement":
+            elif retrieval in ("keyword", "keyword_complement"):
                 final_score = _clip01(float(x.get("_keyword_score") or 0.0))
             else:
                 final_score = 0.0
-        if retrieval == "keyword_complement" and not reranked:
-            # 无向量但关键词命中的补集不因向量阈值被过滤掉；>0 已由关键词路径命中。
+        keyword_only = (
+            retrieval in ("keyword", "keyword_complement")
+            and x.get("_cosine") is None
+        )
+        if keyword_only and not has_rerank:
+            # 无向量关键词候选（补集/未获重排名额）走非重排关键词评分路径，
+            # 不因向量阈值被删除；>0 已由关键词路径命中。
             if final_score <= 0:
                 continue
         elif final_score < rerank_min_score:
@@ -774,6 +1068,24 @@ def search_semantic(
         x["_semantic_score"] = semantic_score
         x["_rerank_score_out"] = rerank_score
         passed.append(x)
+    if (
+        not passed
+        and not reranked
+        and not hybrid
+        and rerank_fallback_reason in ("rerank_timeout", "rerank_busy", "rerank_error", "rerank_score_mismatch")
+        and any(x.get("_cosine") is not None for x in scoring_pool)
+    ):
+        # Timeout/failure fallback must not return an empty set when the index has
+        # candidates: return the pre-rerank cosine order even below rerank_min_score.
+        for x in scoring_pool:
+            cosine_score = x.get("_cosine")
+            if cosine_score is None:
+                continue
+            semantic_score = _clip01(cosine_score)
+            x["_final_score"] = semantic_score
+            x["_semantic_score"] = semantic_score
+            x["_rerank_score_out"] = None
+            passed.append(x)
 
     tagconfs = _load_tag_confidences(conn, [x["article_id"] for x in passed])
     public: list[dict[str, Any]] = []
@@ -876,5 +1188,7 @@ def search_semantic(
             keyword_truncated=keyword_truncated,
             keyword_complement=keyword_complement,
             keyword_complement_truncated=keyword_complement_truncated,
+            rerank_fallback_reason=rerank_fallback_reason,
+            rerank_candidates=rerank_candidates,
         ),
     }

@@ -368,41 +368,56 @@ def test_wp4_cache_hit_shadow_rows_and_metadata_restored(tmp_path):
     )
     db.init_db(settings.db_path)
     body = "某项目申报通知：截止2026年12月31日，人工智能方向。" * 5
-    ids = ["a" * 32, "b" * 32]
-    for i, aid in enumerate(ids):
+    aid = "a" * 32
+
+    def _run(event_id: str):
+        from app import ingest
+
         event = build_reconcile_event(
-            namespace="news", article=_live_article(aid, body), event_id=f"e-wp6-cache-{i}",
+            namespace="news", article=_live_article(aid, body), event_id=event_id,
         )
         conn = db.connect(settings.db_path)
         try:
-            from app import ingest
             res = ingest.ingest_batch(conn, settings, {"schema_version": 1, "events": [event]})
-            assert res["results"][0]["status"] == "accepted"
+            assert res["results"][0]["status"] in ("accepted", "duplicate")
         finally:
             conn.close()
         llm = FakeLLM(settings)
         pool = StageWorkerPool(
             settings, llm=llm, runtime=FakeRuntime(),
-            clock=lambda: dt.datetime.now(dt.timezone.utc), worker_id=f"worker-cache-{i}",
+            clock=lambda: dt.datetime.now(dt.timezone.utc), worker_id="worker-cache",
         )
         summary = pool.run_once()
         assert summary["failed"] == 0
-        if i == 1:
-            # Second same-content article hits WP7 cache for the five LLM stages.
-            assert set(llm.calls) <= {"extract"}
+        return llm
+
+    first_llm = _run("e-wp6-cache-0")
+    assert set(first_llm.calls) == {"classify", "relevance", "tags", "extract", "value"}
+    # Same article/content requeue: every LLM stage hits the article-scoped cache.
     conn = db.connect(settings.db_path)
     try:
-        expected_refs = {shadow_results.article_ref(aid, key="server-secret") for aid in ids}
+        conn.execute("DELETE FROM analysis_shadow_results")
+        conn.execute(
+            "DELETE FROM analysis_stage_results WHERE stage_key IN"
+            " (SELECT stage_key FROM analysis_stage_runs WHERE article_id=?)",
+            (aid,),
+        )
+        conn.execute("DELETE FROM analysis_stage_runs WHERE article_id=?", (aid,))
+        conn.execute("DELETE FROM analyzed_articles WHERE article_id=?", (aid,))
+        conn.commit()
+    finally:
+        conn.close()
+    second_llm = _run("e-wp6-cache-1")
+    assert second_llm.calls == [], second_llm.calls
+    conn = db.connect(settings.db_path)
+    try:
+        expected_ref = shadow_results.article_ref(aid, key="server-secret")
         shadows = [dict(r) for r in conn.execute("SELECT * FROM analysis_shadow_results").fetchall()]
-        assert {r["article_ref"] for r in shadows} == expected_refs
-        assert len(shadows) == 10
-        per_ref: dict[str, int] = {}
-        for row in shadows:
-            per_ref[row["article_ref"]] = per_ref.get(row["article_ref"], 0) + 1
-        assert per_ref == {ref: 5 for ref in expected_refs}
+        assert {r["article_ref"] for r in shadows} == {expected_ref}
+        assert len(shadows) == 5
         rows = [dict(r) for r in conn.execute("SELECT * FROM analyzed_articles ORDER BY article_id").fetchall()]
-        assert len(rows) == 2
-        second = rows[1]
+        assert len(rows) == 1
+        second = rows[0]
         assert second["value_engine"] == "llm"
         meta = json.loads(second["engine_metadata_json"])
         assert meta["value"]["engine"] == "llm"
@@ -415,7 +430,7 @@ def test_wp4_cache_hit_shadow_rows_and_metadata_restored(tmp_path):
         assert meta["relevance"]["engine"] == "llm" and meta["tags"]["engine"] == "llm"
         stages = [dict(r) for r in conn.execute(
             "SELECT stage, engine, confidence, rule_version FROM analysis_stage_runs "
-            "WHERE article_id=? AND status='succeeded'", (ids[1],)
+            "WHERE article_id=? AND status='succeeded'", (aid,)
         ).fetchall()]
         by_stage = {r["stage"]: r for r in stages}
         for stage in ("classify", "relevance", "tags", "value"):

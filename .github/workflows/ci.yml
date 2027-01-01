@@ -120,6 +120,13 @@ jobs:
           docker run --rm \
             -v "$PWD/tests:/app/tests:ro" \
             -v "$PWD/tools:/app/tools:ro" \
+            -v "$PWD/Dockerfile:/app/Dockerfile:ro" \
+            -v "$PWD/pyproject.toml:/app/pyproject.toml:ro" \
+            -v "$PWD/requirements.lock:/app/requirements.lock:ro" \
+            -v "$PWD/MODEL_MANIFEST.json:/app/MODEL_MANIFEST.json:ro" \
+            -v "$PWD/.env.example:/app/.env.example:ro" \
+            -v "$PWD/docker-compose.yml:/app/docker-compose.yml:ro" \
+            -v "$PWD/docs:/app/docs:ro" \
             -e DATA_DIR=/tmp/data \
             news-insight:ci sh -c "
               python -m pip install --user --no-cache-dir -q pytest 'pyyaml>=6,<7' &&
