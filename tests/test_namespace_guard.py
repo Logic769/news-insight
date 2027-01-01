@@ -615,3 +615,19 @@ def test_readonly_unbound_legacy_reports_readiness_reason(tmp_path: Path) -> Non
             assert client.get("/v1/search", params={"q": "合成"}).status_code == 200
     finally:
         os.chmod(settings.db_path, stat.S_IWRITE | stat.S_IREAD)
+
+
+def test_operational_hot_path_uses_bound_identity_without_history_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _settings(tmp_path)
+    db.init_db(settings.db_path)
+
+    def _forbidden_scan(_conn: sqlite3.Connection) -> set[str]:
+        raise AssertionError("bound operational summary must not rescan history tables")
+
+    monkeypatch.setattr(namespace_guard, "_history_namespaces", _forbidden_scan)
+    summary = readiness.operational_summary(settings)
+    assert summary["available"] is True
+    assert "namespace_binding_missing" not in summary["reasons"]
+    assert "namespace_binding_conflict" not in summary["reasons"]

@@ -438,7 +438,9 @@ def operational_summary(
         conn = _connect_readonly(settings.db_path)
         conn.execute("BEGIN")
         ns_diag = namespace_guard.namespace_binding_diagnostics(
-            conn, expected_namespace=analysis_contract.configured_namespace()
+            conn,
+            expected_namespace=analysis_contract.configured_namespace(),
+            deep=False,
         )
         namespace_ok = ns_diag.get("state") == "bound_matching"
         namespace_reason = None

@@ -206,12 +206,29 @@ def assert_bound_namespace(conn: sqlite3.Connection, namespace: str) -> None:
 
 
 def namespace_binding_diagnostics(
-    conn: sqlite3.Connection, *, expected_namespace: str | None = None
+    conn: sqlite3.Connection,
+    *,
+    expected_namespace: str | None = None,
+    deep: bool = True,
 ) -> dict[str, Any]:
     """Sanitized diagnostics: namespace count and conflict type only."""
     expected = _validate(expected_namespace) if expected_namespace else None
     try:
         present, bound = _read_binding(conn)
+        # Hot-path callers (ingest gate / worker heartbeat) only need the
+        # authoritative binding when it already matches the instance. Once a
+        # store is bound, all guarded writes fail closed on mismatch, so rescanning
+        # every historical table on each request adds latency without changing
+        # enforcement. Deep diagnostics (readiness endpoint) still scan history.
+        if not deep and present and bound is not None and (
+            expected is None or bound == expected
+        ):
+            return {
+                "state": "bound_matching" if expected is not None else "bound",
+                "namespace_count": 1,
+                "conflict_type": None,
+                "table_present": True,
+            }
         history = _history_namespaces(conn)
     except sqlite3.Error:
         return {
