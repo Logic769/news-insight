@@ -11,6 +11,7 @@ import math
 import os
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 from app import search_config
 
@@ -68,6 +69,42 @@ def _env_trusted_proxies() -> tuple[str, ...]:
     """Explicit trusted reverse-proxy peers (IP/CIDR). Default: trust none."""
     raw = _env("INSIGHT_TRUSTED_PROXY_IPS") or _env("TRUSTED_PROXY_IPS")
     return tuple(part.strip() for part in raw.split(",") if part.strip())
+
+
+def _use_container_app_data() -> bool:
+    """POSIX 容器兼容：仅当 /app 存在且可写时才回落到 /app/data。"""
+    if os.name != "posix":
+        return False
+    app_root = Path("/app")
+    try:
+        return app_root.is_dir() and os.access(app_root, os.W_OK)
+    except OSError:
+        return False
+
+
+def resolve_storage_paths() -> tuple[Path, Path | None]:
+    """解析 (data_dir, db_path 覆盖值)。
+
+    优先级：DATA_DIR 显式设置 > INSIGHT_DB 显式设置（data_dir=父目录、db=该文件）
+    > POSIX 且 /app 可写时 /app/data（容器兼容）> 当前目录 ./data。
+    """
+    raw_data_dir = _env("DATA_DIR")
+    raw_insight_db = _env("INSIGHT_DB")
+    if raw_data_dir:
+        if raw_insight_db:
+            logging.getLogger("news_insight.settings").warning(
+                "DATA_DIR 与 INSIGHT_DB 同时设置：以 DATA_DIR 为准，数据库为 <DATA_DIR>/insight.db"
+            )
+        return Path(raw_data_dir), None
+    if raw_insight_db:
+        db_path = Path(raw_insight_db)
+        return db_path.parent, db_path
+    if _use_container_app_data():
+        return Path("/app/data"), None
+    return Path("data"), None
+
+
+_UNSET_DATA_DIR: Any = object()
 
 
 def _env_float_unit(name: str, default: float) -> float:
@@ -262,6 +299,8 @@ def _env_float_valid(
 
 @dataclass(frozen=True)
 class Settings:
+    # --- 运行环境（APP_ENV=production 时启动 fail-closed，见 validate_production_settings）---
+    app_env: str = field(default_factory=lambda: _env("APP_ENV", "development").lower())
     # --- upstream news-crawler /v1 -------------------------------------
     news_base_url: str = field(default_factory=lambda: _env("NEWS_BASE_URL", "http://host.docker.internal:8000").rstrip("/"))
     news_api_key: str = field(default_factory=lambda: _env("NEWS_API_KEY"))
@@ -547,7 +586,10 @@ class Settings:
     value_score_active: str = field(default_factory=lambda: _env("VALUE_SCORE_ACTIVE", "legacy").lower())
 
     # --- storage --------------------------------------------------------
-    data_dir: Path = field(default_factory=lambda: Path(_env("DATA_DIR", "/app/data")))
+    # 默认在 __post_init__ 中按 DATA_DIR / INSIGHT_DB / 容器 / ./data 解析。
+    data_dir: Path = field(default_factory=lambda: _UNSET_DATA_DIR)
+    # INSIGHT_DB 的精确文件路径（仅当 data_dir 未显式指定或与其父目录一致时生效）。
+    _db_path_override: Path | None = field(default=None, repr=False)
 
     # --- WP4 durable stage queue / worker (默认 off，不改变现有分析路径) ---
     stage_queue_mode: str = field(
@@ -777,8 +819,25 @@ class Settings:
     fixtures_dir: Path = field(default_factory=lambda: Path(_env("FIXTURES_DIR", "")) if _env("FIXTURES_DIR") else Path(__file__).resolve().parent.parent / "fixtures")
     vocab_dir: Path = field(default_factory=lambda: Path(__file__).resolve().parent / "vocab")
 
+    def __post_init__(self) -> None:
+        raw_data_dir = self.data_dir
+        override = self._db_path_override
+        if raw_data_dir is _UNSET_DATA_DIR:
+            data_dir, env_override = resolve_storage_paths()
+            if override is None:
+                override = env_override
+        else:
+            data_dir = Path(raw_data_dir)
+            # 显式 data_dir 优先；replace 携带的旧 db 覆盖只在同一目录下保留。
+            if override is not None and override.parent != data_dir:
+                override = None
+        object.__setattr__(self, "data_dir", data_dir)
+        object.__setattr__(self, "_db_path_override", override)
+
     @property
     def db_path(self) -> Path:
+        if self._db_path_override is not None:
+            return self._db_path_override
         return self.data_dir / "insight.db"
 
     @property
@@ -804,8 +863,33 @@ class Settings:
         return self.value_score_active == "v2"
 
 
+def validate_production_settings(settings: Settings) -> None:
+    """APP_ENV=production 时强制 fail-closed：三项部署前提缺一即拒绝启动。"""
+    # 直接构造 Settings 可能绕过 _env 的 strip；这里统一归一化后再比较。
+    app_env = str(settings.app_env or "").strip().lower()
+    if app_env not in ("development", "production", "test"):
+        logging.getLogger("news_insight.settings").warning(
+            "APP_ENV=%r 未知（可选 development/production/test），按非 production 处理",
+            app_env,
+        )
+    if app_env != "production":
+        return
+    missing: list[str] = []
+    if settings.require_auth is not True:
+        missing.append("INSIGHT_REQUIRE_AUTH=1")
+    if str(settings.news_source_mode or "").strip().lower() != "live":
+        missing.append("NEWS_SOURCE_MODE=live")
+    if not str(settings.news_api_key or "").strip():
+        missing.append("NEWS_API_KEY")
+    if missing:
+        raise RuntimeError(
+            "APP_ENV=production 配置不完整，拒绝启动；缺少或不符合: " + ", ".join(missing)
+        )
+
+
 def load_settings() -> Settings:
     settings = normalize_stage_settings(Settings())
+    validate_production_settings(settings)
     if not (settings.api_key or settings.require_auth):
         logging.getLogger("news_insight.settings").warning(
             "未配置 INSIGHT_API_KEY：/v1 端点对所有能访问本端口的人开放（POST /v1/analyze 会消耗 LLM 额度）"

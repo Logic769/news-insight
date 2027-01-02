@@ -55,10 +55,10 @@ from app.jobs import (  # noqa: F401 - ANALYZE_LOCK re-exported for callers/test
 from app.llm import LLMPauseError
 from app.lockfile import ProcessFileLock
 from app.model_runtime import build_model_runtime, set_active_runtime
-from app.news_client import NewsClient, UpstreamError
+from app.news_client import NewsClient, UpstreamError, sanitize_upstream_reason
 from app.pipeline import analyze_batch, connect
 from app.prune import prune
-from app.settings import Settings, load_settings
+from app.settings import Settings, load_settings, validate_production_settings
 from app.tagging import load_categories, load_industries, load_vocab
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -638,6 +638,8 @@ class AdminSiteUpdate(BaseModel):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings: Settings = app.state.settings
+    # production 缺配置必须最先失败：发生在 mkdir / DB 初始化之前。
+    validate_production_settings(settings)
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     db.init_db(settings.db_path)
     LOG.info("db ready at %s", settings.db_path)
@@ -986,11 +988,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             409: "conflict",
             422: "validation_error",
         }.get(status, "upstream_error")
+        reason = ""
+        if status in (400, 404, 409, 422):
+            reason = sanitize_upstream_reason(getattr(exc, "upstream_message", ""))
+        full_message = message
+        details: dict[str, Any] | None = None
+        if reason:
+            if reason not in message:
+                full_message = f"{message}：{reason}" if message else reason
+            details = {"upstream_reason": reason}
         return wire.http_error(
             status,
-            message,
+            full_message,
             code=code,
             retryable=status >= 500,
+            details=details,
         )
 
     def _audit(

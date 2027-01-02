@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+import unicodedata
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -35,15 +37,119 @@ LOG = logging.getLogger("news_insight.news_client")
 # 这里不能跟随 limit 放大，否则 limit>100 会被上游 422 拒绝并静默回退演示数据。
 _MAX_PAGE_SIZE = 100
 
+_MAX_UPSTREAM_REASON_CHARS = 300
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+
 
 class UpstreamError(RuntimeError):
     """Raised when the news-crawler API is unreachable or returns an error."""
 
-    def __init__(self, message: str, *, status_code: int | None = None, fallbackable: bool = True):
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        fallbackable: bool = True,
+        upstream_message: str = "",
+    ):
         super().__init__(message)
         self.status_code = status_code
         # 4xx 是本端参数/鉴权问题，回退演示数据只会掩盖错误；只有网络/5xx 才允许 auto 回退。
         self.fallbackable = fallbackable
+        # 上游可读原因（单行、去控制字符、限长）；无原因时为空串。
+        self.upstream_message = upstream_message
+
+
+def sanitize_upstream_reason(
+    value: Any, *, max_chars: int = _MAX_UPSTREAM_REASON_CHARS
+) -> str:
+    """把上游错误压成单行、去控制字符并限长，不携带堆栈或大响应体。"""
+    if value is None:
+        return ""
+    text = value if isinstance(value, str) else str(value)
+    # 去掉孤立代理项等无法按 UTF-8 编码的字符，避免后续 JSON/HTTP 编码 500。
+    text = text.encode("utf-8", "ignore").decode("utf-8", "ignore")
+    # 先截断再做正则/空白归一，避免对超大响应体做全量处理。
+    text = text[: max_chars * 4]
+    text = _CONTROL_CHARS_RE.sub(" ", text)
+    # 剥离 Unicode Cf 格式字符（双向控制符、零宽字符等）。
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    text = " ".join(text.split())
+    if len(text) > max_chars:
+        text = text[:max_chars].rstrip()
+    return text
+
+
+def _reason_text(value: Any) -> str:
+    if isinstance(value, str):
+        return sanitize_upstream_reason(value)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return sanitize_upstream_reason(str(value))
+    return ""
+
+
+def _upstream_reason_from_body(body: Any) -> str:
+    """按 error.message / error.detail / detail(str) / message 顺序取可读原因。"""
+    if not isinstance(body, dict):
+        return ""
+    error = body.get("error")
+    if isinstance(error, dict):
+        for key in ("message", "detail"):
+            reason = _reason_text(error.get(key))
+            if reason:
+                return reason
+    for key in ("detail", "message", "msg"):
+        reason = _reason_text(body.get(key))
+        if reason:
+            return reason
+    return ""
+
+
+def _header_value(headers: Any, name: str) -> str:
+    if headers is None:
+        return ""
+    try:
+        value = headers.get(name)
+    except (AttributeError, TypeError):
+        value = None
+    if value is not None:
+        return str(value)
+    try:
+        for key, candidate in headers.items():
+            if str(key).lower() == name.lower():
+                return str(candidate)
+    except (AttributeError, TypeError):
+        return ""
+    return ""
+
+
+def _looks_like_html_response(resp: Any) -> bool:
+    """上游/网关 HTML 错误页（Nginx 404 等）不能作为业务可读原因透传。"""
+    content_type = _header_value(getattr(resp, "headers", None), "content-type").lower()
+    if "text/html" in content_type or "application/xhtml" in content_type:
+        return True
+    text = getattr(resp, "text", "")
+    if not isinstance(text, str):
+        text = str(text or "")
+    return text.lstrip().startswith("<")
+
+
+def _response_text_fallback(resp: Any) -> str:
+    if _looks_like_html_response(resp):
+        return ""
+    return sanitize_upstream_reason(getattr(resp, "text", ""))
+
+
+def _upstream_reason_from_response(resp: Any) -> str:
+    # HTML 错误页（Content-Type 为 HTML 或文本以 < 开头）一律不透传，
+    # 即使网关误把 HTML 标成 JSON 也不把原始页面带进业务错误消息。
+    if _looks_like_html_response(resp):
+        return ""
+    try:
+        body = resp.json()
+    except ValueError:
+        return _response_text_fallback(resp)
+    return _upstream_reason_from_body(body) or _response_text_fallback(resp)
 
 
 def _to_int(value: Any, default: int = 0) -> int:
@@ -245,19 +351,21 @@ class NewsClient:
         except httpx.HTTPError as exc:
             raise UpstreamError(f"无法连接新闻 API {url}: {exc}") from exc
         if resp.status_code == 404:
-            raise UpstreamError("站点不存在", status_code=404, fallbackable=False)
-        if resp.status_code >= 400:
-            detail = resp.text[:300]
-            try:
-                body = resp.json()
-                if isinstance(body, dict) and body.get("detail"):
-                    detail = str(body["detail"])
-            except ValueError:
-                pass
             raise UpstreamError(
-                f"新闻 API 返回 {resp.status_code}: {detail}",
+                "站点不存在",
+                status_code=404,
+                fallbackable=False,
+                upstream_message=_upstream_reason_from_response(resp),
+            )
+        if resp.status_code >= 400:
+            reason = _upstream_reason_from_response(resp)
+            detail = reason or _response_text_fallback(resp)
+            suffix = f": {detail}" if detail else ""
+            raise UpstreamError(
+                f"新闻 API 返回 {resp.status_code}{suffix}",
                 status_code=resp.status_code,
                 fallbackable=False,
+                upstream_message=reason,
             )
         if resp.status_code == 204 or not resp.content:
             return None

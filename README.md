@@ -55,6 +55,8 @@ curl "http://localhost:8020/v1/extractions?schema=project_application&due_before
 - **端口只绑 `127.0.0.1`**。`POST /v1/analyze` 会花 LLM 额度，不该默认暴露给局域网。要让别的机器访问，设 `INSIGHT_BIND=0.0.0.0`，**并先配好 `INSIGHT_API_KEY`**。
 - **数据落在命名卷 `insight_data`**。bind mount 的 `./data` 由 docker daemon 以 `root:root` 创建，而容器以 uid 10001 运行，Linux 上首次启动会因 SQLite 无法读写而崩溃循环。想直接看 `insight.db`：`mkdir -p data && sudo chown 10001 data`，再设 `INSIGHT_DATA_DIR=./data`。
 - **API 默认 8 个 uvicorn worker**（`INSIGHT_API_WORKERS`，仅 `docker compose` 默认值；直接 `docker run` 仍为 1）。多 worker 用于把 20 并发混合查询的 p95 压到 3 秒内；分析批次通过 `DATA_DIR/.insight.analyze.lock` 跨进程串行，不会因为多 worker 重复消耗 LLM。
+- **非容器启动的数据路径**：不再默认写 `/app/data`。`DATA_DIR` 显式设置时用它（库为 `$DATA_DIR/insight.db`）；否则 `INSIGHT_DB` 指定的文件即数据库（`data_dir` 取其父目录）；否则仅 POSIX 且 `/app` 可写时用 `/app/data`，其他情况落到当前目录 `./data`。两者同时设置时 `DATA_DIR` 优先。
+- **生产 fail-closed**：`APP_ENV=production` 时必须同时满足 `INSIGHT_REQUIRE_AUTH=1`、`NEWS_SOURCE_MODE=live`、`NEWS_API_KEY` 非空，任一不满足启动即报错并列出缺少项；默认 `development` 保持旧行为。
 
 不启动爬虫也能验证：`NEWS_SOURCE_MODE=demo` 时使用 `fixtures/articles.json` 的内置新闻（含两篇申报公告、一篇降准、一篇融资）。
 
@@ -136,6 +138,8 @@ LLM_API_KEY=ollama
 | `IDEMPOTENCY_TTL_SECONDS` | 86400 | WP9 `Idempotency-Key` 成功响应缓存 TTL（秒，1–604800，默认 24h）；过期自动按未命中处理并由 prune 清理 |
 | `INSIGHT_API_WORKERS` | 8（compose）/ 1（docker run） | API 的 uvicorn 进程数；只影响 HTTP 并发，不影响分析吞吐 |
 | `NEWS_DETAIL_CONCURRENCY` | 16 | 从上游补正文的并发请求数（1–64） |
+| `APP_ENV` | development | 可选 `development`/`production`/`test`（未知值告警并按非 production 处理）；`production` 时启动前 fail-closed：必须同时满足 `INSIGHT_REQUIRE_AUTH=1`、`NEWS_SOURCE_MODE=live`、`NEWS_API_KEY` 非空，否则拒绝启动（错误只列出缺少项，不回显密钥值） |
+| `DATA_DIR` / `INSIGHT_DB` | 见说明 | 数据目录/库文件解析：`DATA_DIR` 显式优先（库为 `$DATA_DIR/insight.db`）；否则 `INSIGHT_DB` 指定库文件（`data_dir` 取其父目录）；否则 POSIX 且 `/app` 可写时 `/app/data`，其余回退当前目录 `./data`；两者同时设置时 `DATA_DIR` 优先 |
 | `LLM_MAX_CONCURRENCY` | 100 | 供应商侧同时请求上限（1–200）；超过时本地排队，用于避免瞬时打爆网关 |
 | `LLM_KILL_SWITCH` | 0 | `1` 时关闭全部 LLM 请求，各阶段显式降级为规则/确定性路径 |
 | `LLM_KILL_SWITCH_{CLASSIFY,RELEVANCE,TAGS,EXTRACT,VALUE}` | 0 | 单阶段 LLM kill switch（与全局 `LLM_KILL_SWITCH` 取或）：`1` 只阻止该阶段新的 LLM 调用并走规则/确定性降级，仍写入真实 engine/fallback_reason，不伪装成 LLM 成功；未知阶段只受全局开关控制 |

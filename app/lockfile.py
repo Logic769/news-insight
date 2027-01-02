@@ -69,8 +69,12 @@ class ProcessFileLock:
     def _path(self) -> Path:
         if self._data_dir is not None:
             return self._data_dir / self._filename
-        data_dir = os.environ.get("DATA_DIR") or "/app/data"
-        return Path(data_dir) / self._filename
+        # 未绑定时复用 Settings 的同一套 DATA_DIR / INSIGHT_DB / 容器 / ./data 解析。
+        # 延迟导入避免与 settings 侧形成模块级循环依赖。
+        from app.settings import resolve_storage_paths
+
+        data_dir, _ = resolve_storage_paths()
+        return data_dir / self._filename
 
     def acquire(self, blocking: bool = False) -> bool:
         # blocking=True 会无限等待；生产路径一律用 False（拿不到就快速失败）。

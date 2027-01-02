@@ -426,6 +426,169 @@ def test_admin_sites_proxy_passes_upstream_422(client, monkeypatch):
     assert resp.json()["code"] == 42201
 
 
+@pytest.mark.parametrize(
+    ("status", "expected_code", "expected_machine", "reason", "prefix"),
+    [
+        (400, 40001, "bad_request", "目标地址属于内网、回环或保留地址，已拒绝", "创建站点配置失败"),
+        (409, 40901, "conflict", "站点名称已存在", "创建站点配置失败"),
+        (422, 42201, "validation_error", "字段 item_xpath 不合法", "更新站点配置失败"),
+    ],
+)
+def test_admin_sites_proxy_passes_readable_upstream_reason(
+    client, monkeypatch, status, expected_code, expected_machine, reason, prefix
+):
+    """ISSUE-07：crawler 的可读校验原因必须进入 msg 与 error.details.upstream_reason。"""
+    _create_user(client, "root", role="admin")
+    headers = _auth(_token(client, "root"))
+    if status == 422:
+        def reject(self, name, payload):
+            raise UpstreamError(
+                f"新闻 API 返回 {status}: {reason}",
+                status_code=status,
+                fallbackable=False,
+                upstream_message=reason,
+            )
+
+        monkeypatch.setattr("app.main.NewsClient.update_site", reject)
+        resp = client.patch(
+            "/v1/admin/sites/demo", json={"enabled": False}, headers=headers
+        )
+    else:
+        def reject(self, payload):
+            raise UpstreamError(
+                f"新闻 API 返回 {status}: {reason}",
+                status_code=status,
+                fallbackable=False,
+                upstream_message=reason,
+            )
+
+        monkeypatch.setattr("app.main.NewsClient.create_site", reject)
+        resp = client.post(
+            "/v1/admin/sites",
+            json={
+                "name": "示例站",
+                "list_url": "https://example.com/news",
+                "region": "上海",
+            },
+            headers=headers,
+        )
+    assert resp.status_code == status
+    body = resp.json()
+    assert body["code"] == expected_code
+    assert body["error"]["code"] == expected_machine
+    expected_message = f"{prefix}：{reason}"
+    assert body["msg"] == expected_message
+    assert body["error"]["message"] == expected_message
+    assert body["details"]["upstream_reason"] == reason
+    assert body["error"]["details"]["upstream_reason"] == reason
+
+
+def test_admin_sites_proxy_hides_upstream_reason_on_5xx(client, monkeypatch):
+    _create_user(client, "root", role="admin")
+    headers = _auth(_token(client, "root"))
+    marker = "Traceback secret internal 10.0.0.9"
+
+    def boom(self, payload):
+        raise UpstreamError(
+            f"新闻 API 返回 500: {marker}",
+            status_code=500,
+            fallbackable=True,
+            upstream_message=marker,
+        )
+
+    monkeypatch.setattr("app.main.NewsClient.create_site", boom)
+    resp = client.post(
+        "/v1/admin/sites",
+        json={"name": "示例站", "list_url": "https://example.com/news"},
+        headers=headers,
+    )
+    assert resp.status_code == 502
+    body = resp.json()
+    assert body["code"] == 50201
+    assert body["error"]["code"] == "upstream_error"
+    assert marker not in resp.text
+    assert "upstream_reason" not in resp.text
+    assert body.get("details") is None
+
+
+def test_admin_sites_proxy_without_reason_keeps_plain_message(client, monkeypatch):
+    _create_user(client, "root", role="admin")
+    headers = _auth(_token(client, "root"))
+
+    def reject(self, payload):
+        raise UpstreamError(
+            "新闻 API 返回 400: raw upstream body",
+            status_code=400,
+            fallbackable=False,
+        )
+
+    monkeypatch.setattr("app.main.NewsClient.create_site", reject)
+    resp = client.post(
+        "/v1/admin/sites",
+        json={"name": "示例站", "list_url": "https://example.com/news"},
+        headers=headers,
+    )
+    assert resp.status_code == 400
+    body = resp.json()
+    assert body["msg"] == "创建站点配置失败"
+    assert body.get("details") is None
+    assert "upstream_reason" not in resp.text
+
+
+def test_admin_sites_proxy_does_not_repeat_reason_in_message(client, monkeypatch):
+    _create_user(client, "root", role="admin")
+    headers = _auth(_token(client, "root"))
+    reason = "站点名称已存在"
+
+    def reject(self, payload):
+        raise UpstreamError(
+            f"创建站点配置失败：{reason}",
+            status_code=409,
+            fallbackable=False,
+            upstream_message=reason,
+        )
+
+    monkeypatch.setattr("app.main.NewsClient.create_site", reject)
+    resp = client.post(
+        "/v1/admin/sites",
+        json={"name": "示例站", "list_url": "https://example.com/news"},
+        headers=headers,
+    )
+    assert resp.status_code == 409
+    body = resp.json()
+    assert body["msg"] == f"创建站点配置失败：{reason}"
+    assert body["msg"].count(reason) == 1
+    assert body["details"]["upstream_reason"] == reason
+
+
+def test_admin_sites_proxy_sanitizes_unicode_upstream_reason(client, monkeypatch):
+    _create_user(client, "root", role="admin")
+    headers = _auth(_token(client, "root"))
+    raw = "head" + chr(0xD800) + chr(0x202E) + chr(0) + "tail"
+
+    def reject(self, payload):
+        raise UpstreamError(
+            "新闻 API 返回 400: raw upstream body",
+            status_code=400,
+            fallbackable=False,
+            upstream_message=raw,
+        )
+
+    monkeypatch.setattr("app.main.NewsClient.create_site", reject)
+    resp = client.post(
+        "/v1/admin/sites",
+        json={"name": "示例站", "list_url": "https://example.com/news"},
+        headers=headers,
+    )
+    assert resp.status_code == 400
+    body = resp.json()
+    reason = body["details"]["upstream_reason"]
+    assert reason == "head tail"
+    assert chr(0xD800) not in reason
+    assert chr(0x202E) not in reason
+    assert chr(0) not in reason
+
+
 def test_notifications_are_isolated_per_user(client):
     _create_user(client, "u1")
     _create_user(client, "u2")
