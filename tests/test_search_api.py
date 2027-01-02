@@ -374,3 +374,30 @@ def test_articles_filters_and_sorts_by_semantic_score(client):
     assert [row["relevance_score"] for row in rows] == sorted(
         (row["relevance_score"] for row in rows), reverse=True
     )
+
+
+# ---- 语义检索 mode 参数（V3 新增：默认 semantic，无模型时回退 keyword）----
+
+
+def test_search_mode_keyword_equals_default_results(client):
+    """显式 ?mode=keyword 必须和旧的关键词结果一致，且不带 semantic 块。"""
+    default = client.get("/v1/search", params={"q": "申报"}, headers=HEADERS).json()["data"]
+    kw = client.get("/v1/search", params={"q": "申报", "mode": "keyword"}, headers=HEADERS).json()["data"]
+    assert kw["mode"] == "keyword"
+    assert "semantic" not in kw
+    assert kw["groups"] == default["groups"]
+    assert kw["total"] == default["total"]
+
+
+def test_search_default_without_model_falls_back_to_keyword(client):
+    """默认 SEARCH_MODE=semantic 但测试环境没有本地模型 → 回退 keyword 并带原因。"""
+    body = client.get("/v1/search", params={"q": "申报"}, headers=HEADERS).json()["data"]
+    assert body["mode"] == "keyword"
+    assert "fallback_reason" in body["semantic"]
+
+
+def test_search_rejects_unknown_mode(client):
+    assert (
+        client.get("/v1/search", params={"q": "申报", "mode": "vector"}, headers=HEADERS).status_code
+        == 422
+    )

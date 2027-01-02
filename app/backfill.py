@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from app import db
+from app import db, telemetry
 from app.news_client import NewsClient, UpstreamError
 from app.pipeline import connect
 from app.settings import Settings
@@ -157,10 +157,18 @@ def backfill_bodies(settings: Settings, *, limit: int = 500, batch: int = 50) ->
                     if exc.status_code in _GONE_STATUS_CODES:
                         # 上游明确说这篇不存在（死链），不是临时故障。计成 failed 会让
                         # 「failed > 0 就该重跑」永远成立，运维永远等不到停止信号。
-                        LOG.warning("文章已不存在 %s（HTTP %s）", article_id, exc.status_code)
+                        LOG.warning(
+                            "文章已不存在 article_ref=%s（HTTP %s）",
+                            telemetry.pseudonym(article_id),
+                            exc.status_code,
+                        )
                         skipped += 1
                         continue
-                    LOG.warning("取正文失败 %s: %s", article_id, exc)
+                    LOG.warning(
+                        "取正文失败 article_ref=%s: %s",
+                        telemetry.pseudonym(article_id),
+                        telemetry.safe_error_summary(exc, settings),
+                    )
                     failed += 1
                     continue
                 body = (payload or {}).get("raw_content") or (payload or {}).get("content") or ""

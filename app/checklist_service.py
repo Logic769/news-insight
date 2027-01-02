@@ -1,8 +1,8 @@
-"""Shared adapter from analyzed-article rows to the checklist builder.
+"""Adapter from analyzed-article rows to the on-demand checklist builder.
 
-The pipeline and the on-demand HTTP endpoint must feed the builder the exact
-same facts. Keep the mapping here so a change to the extraction payload cannot
-silently make the two paths diverge.
+The HTTP POST endpoint feeds the builder from the stored article row; the
+pipeline no longer generates checklists. Keep the mapping here so changes to
+the extraction payload and the on-demand endpoint cannot silently diverge.
 """
 
 from __future__ import annotations
@@ -10,7 +10,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from app.checklist import ChecklistResult, build_checklist, to_dicts
+from app import telemetry
+from app.checklist import (
+    CHECKLIST_PROMPT_VERSION,
+    ChecklistResult,
+    build_checklist,
+    to_dicts,
+)
 from app.llm import LLMClient
 from app.settings import Settings
 
@@ -97,15 +103,24 @@ def build_for_input(
     """Generate one checklist, reusing a caller-owned LLM client when given."""
     client = llm or LLMClient(settings)
     try:
-        return build_checklist(
-            client,
-            source.title,
-            source.body,
-            source.fields,
-            raw_texts=source.raw_texts,
-            verified=source.verified,
-            body_chars=settings.extract_body_chars,
-        )
+        with telemetry.run_scope(
+            trace_id=telemetry.new_trace_id(),
+            article_ref=telemetry.pseudonym(source.article_id),
+        ):
+            with telemetry.stage_scope(
+                "checklist", prompt_version=CHECKLIST_PROMPT_VERSION, settings=settings
+            ) as state:
+                result = build_checklist(
+                    client,
+                    source.title,
+                    source.body,
+                    source.fields,
+                    raw_texts=source.raw_texts,
+                    verified=source.verified,
+                    body_chars=settings.extract_body_chars,
+                )
+                state.finish(result.engine)
+                return result
     finally:
         if llm is None:
             client.close()

@@ -25,6 +25,8 @@ from urllib.parse import quote
 
 import httpx
 
+from app import concurrency as concurrency_mod
+from app import telemetry
 from app.settings import Settings
 
 LOG = logging.getLogger("news_insight.news_client")
@@ -208,7 +210,10 @@ class NewsClient:
         except UpstreamError as exc:
             if self.settings.news_source_mode == "live" or not exc.fallbackable:
                 raise
-            LOG.warning("上游不可用，回退到内置演示数据: %s", exc)
+            LOG.warning(
+                "上游不可用，回退到内置演示数据: %s",
+                telemetry.sanitize_upstream_text(exc, self.settings),
+            )
             self.fallback_reason = str(exc)
             rows = self._demo_rows()
             return [NewsArticle.from_payload(r) for r in rows][offset : offset + limit], "demo"
@@ -297,11 +302,15 @@ class NewsClient:
         if not pending:
             return items
 
-        def fill(art: NewsArticle) -> None:
+        def _fill(art: NewsArticle) -> None:
             try:
                 detail = self.get_article(art.id)
             except (UpstreamError, ValueError, KeyError, TypeError) as exc:
-                LOG.warning("详情获取失败，标记待重试 %s: %s", art.id, exc)
+                LOG.warning(
+                    "详情获取失败，标记待重试 %s: %s",
+                    telemetry.pseudonym(art.id),
+                    telemetry.sanitize_upstream_text(exc, self.settings),
+                )
                 art.body_ok = False
                 return
             merged = NewsArticle.from_payload({**detail, "id": art.id})
@@ -313,6 +322,28 @@ class NewsClient:
             art.raw_content = merged.raw_content
             art.body_html = merged.body_html
             art.content_length = merged.content_length or art.content_length
+
+        def fill(art: NewsArticle) -> None:
+            # WP4: per-source fetch ceiling (shared across instances); waits hold no DB tx.
+            # WP3: DB lease makes the per-source ceiling shared across worker processes.
+            handle = concurrency_mod.acquire(
+                self.settings,
+                "news_source",
+                art.source or "unknown",
+                self.settings.news_source_max_concurrency,
+                timeout=None,
+                lease_seconds=max(
+                    float(getattr(self.settings, "concurrency_lease_seconds", 300) or 300),
+                    float(getattr(self.settings, "news_timeout", 15.0) or 15.0) * 2.0 + 30.0,
+                ),
+            )
+            if handle is None:
+                _fill(art)
+                return
+            try:
+                _fill(art)
+            finally:
+                handle.release()
 
         concurrency = max(1, min(self.settings.news_detail_concurrency, len(pending)))
         if concurrency == 1:

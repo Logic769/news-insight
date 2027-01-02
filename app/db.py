@@ -9,16 +9,19 @@ the crawler is by `article_id` (the upstream `id` field).
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import logging
+import math
 import re
 import sqlite3
+import uuid
 from collections.abc import Iterable, Sequence
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from app import html_sanitize
+from app import analysis_contract, html_sanitize, namespace_guard, telemetry
 from app import search as search_mod
 from app.lockfile import job_lease_lock
 from app.tagging import TagDef
@@ -61,12 +64,27 @@ CREATE TABLE IF NOT EXISTS analyzed_articles (
     industry        TEXT,               -- 行业领域（单选），industries.json 的 id；NULL = 行业功能上线前分析的历史行
     industry_confidence REAL,
     industry_engine TEXT,               -- llm / rules / none
-    relevance_score REAL,               -- 文章级语义相关性 0-1；NULL = 语义评分功能上线前分析的历史行
+    relevance_score REAL,               -- 文章级语义相关性 v1（0-1）；旧口径，保留用于回滚/推荐
     relevance_engine TEXT,              -- llm / rules
     relevance_reason TEXT,              -- 评分依据（LLM 摘要或规则命中说明）
+    value_score REAL,                   -- 文章价值分 v2（0-1），无用户行为；NULL = 尚未评分
+    value_band TEXT,                    -- 高/中/低档位（high/medium/low），由服务端校准阈值计算
+    category_fit REAL,                  -- 文章与所属分类的贴合度 0-1
+    value_engine TEXT,                  -- llm / rules / deterministic（other 短路，不重试）
+    value_reason TEXT,                  -- 价值分理由
+    value_score_version TEXT,           -- 当前物化到本行的评分版本（如 value-v2）
     tag_engine      TEXT,
     extract_engine  TEXT,
-    analyzed_at     TEXT NOT NULL
+    analyzed_at     TEXT NOT NULL,
+    content_hash     TEXT,              -- WP3: 当前投影对应的分析输入 hash（sha256:...）
+    hash_version     TEXT,              -- WP3: news-analysis-input-v1
+    analysis_version TEXT,              -- WP3: 流水线版本集合
+    input_parts_json TEXT,              -- WP3: 当前投影的输入分组 hash（无正文）
+    source_updated_at TEXT,             -- WP3: 上游文章 updated_at 快照
+    source_run_id    TEXT,              -- WP3: 上游 run_id（可空）
+    ingested_at      TEXT,              -- WP3: 该版本进入 insight 的 UTC 时间
+    analysis_state   TEXT NOT NULL DEFAULT 'legacy', -- legacy|pending|refreshing|complete|degraded
+    engine_metadata_json TEXT             -- WP6: per-stage engine/model/rule/confidence/fallback metadata (no text/secrets)
 );
 
 CREATE TABLE IF NOT EXISTS article_tags (
@@ -98,7 +116,15 @@ CREATE TABLE IF NOT EXISTS runs (
     analyzed    INTEGER NOT NULL DEFAULT 0,
     skipped     INTEGER NOT NULL DEFAULT 0,
     errors      INTEGER NOT NULL DEFAULT 0,
-    detail      TEXT
+    detail      TEXT,
+    run_key     TEXT,
+    trigger     TEXT,
+    namespace   TEXT,
+    analysis_version TEXT,
+    cursor_from TEXT,
+    cursor_to   TEXT,
+    heartbeat_at TEXT,
+    error_category TEXT
 );
 
 -- 清单是抽取结果的派生视图：单独成表，重新生成不会碰事实表。
@@ -204,6 +230,22 @@ CREATE TABLE IF NOT EXISTS operation_logs (
     created_at TEXT NOT NULL
 );
 
+-- WP9: Idempotency-Key 成功响应缓存。只存 key/请求体 hash 与脱敏响应，不存明文 key/body；
+-- 主键作用域 (actor, method, route, key_hash)，跨用户/跨路由隔离。
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    actor_key      TEXT NOT NULL,
+    method         TEXT NOT NULL,
+    route          TEXT NOT NULL,
+    key_hash       TEXT NOT NULL,
+    request_hash   TEXT NOT NULL,
+    status_code    INTEGER NOT NULL,
+    response_json  TEXT NOT NULL,
+    response_headers_json TEXT,
+    created_at     TEXT NOT NULL,
+    expires_at     TEXT NOT NULL,
+    PRIMARY KEY (actor_key, method, route, key_hash)
+);
+
 CREATE TABLE IF NOT EXISTS sites (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     name       TEXT NOT NULL UNIQUE,
@@ -225,8 +267,57 @@ CREATE TABLE IF NOT EXISTS analysis_jobs (
     error       TEXT,
     created_at  TEXT NOT NULL,
     started_at  TEXT,
-    finished_at TEXT
+    finished_at TEXT,
+    analysis_run_id INTEGER,
+    heartbeat_at TEXT,
+    retry_after_at TEXT,
+    error_category TEXT,
+    partial     INTEGER NOT NULL DEFAULT 0,
+    degraded    INTEGER NOT NULL DEFAULT 0,
+    progress_json TEXT,
+    recovery_attempts INTEGER NOT NULL DEFAULT 0,
+    last_recovery_at TEXT,
+    enqueue_complete INTEGER NOT NULL DEFAULT 1
 );
+
+-- WP4 运行/作业账本：把 ingest 批次、/v1/jobs 作业与阶段队列关联起来。
+-- 不替代旧 runs / analysis_jobs；只存编排状态与脱敏摘要，不存正文/prompt/密钥。
+CREATE TABLE IF NOT EXISTS analysis_runs (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_uid          TEXT NOT NULL UNIQUE,
+    job_id           TEXT,
+    legacy_run_id    INTEGER,
+    namespace        TEXT NOT NULL DEFAULT 'news',
+    trigger          TEXT NOT NULL,
+    trigger_ref      TEXT,
+    mode             TEXT NOT NULL DEFAULT '',
+    analysis_version TEXT NOT NULL DEFAULT '',
+    params_json      TEXT NOT NULL DEFAULT '{}',
+    status           TEXT NOT NULL,  -- queued|running|succeeded|partial|failed|cancelled|aborted
+    lease_owner      TEXT,
+    lease_until      TEXT,
+    heartbeat_at     TEXT,
+    attempts         INTEGER NOT NULL DEFAULT 0,
+    error_category   TEXT,
+    error_summary    TEXT,
+    retry_after_at   TEXT,
+    started_at       TEXT,
+    finished_at      TEXT,
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL
+);
+
+-- Explicit job -> run dependencies: a job can depend on stages owned by
+-- multiple runs (reused generations), so terminal aggregation and cancel must
+-- consult every linked run instead of a single analysis_run_id.
+CREATE TABLE IF NOT EXISTS analysis_job_runs (
+    job_id          TEXT NOT NULL,
+    analysis_run_id INTEGER NOT NULL,
+    created_at      TEXT NOT NULL,
+    PRIMARY KEY (job_id, analysis_run_id)
+);
+CREATE INDEX IF NOT EXISTS idx_analysis_job_runs_run
+    ON analysis_job_runs(analysis_run_id, job_id);
 
 CREATE INDEX IF NOT EXISTS idx_tags_tag ON article_tags(tag);
 CREATE INDEX IF NOT EXISTS idx_analysis_jobs_status ON analysis_jobs(status, created_at);
@@ -242,6 +333,427 @@ CREATE INDEX IF NOT EXISTS idx_search_history_user ON user_search_history(user_i
 CREATE INDEX IF NOT EXISTS idx_operation_logs_created ON operation_logs(created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_operation_logs_action ON operation_logs(action, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sites_enabled ON sites(enabled, name);
+
+-- semantic search：每篇已分析文章的嵌入向量（float32 little-endian，L2 单位化后存，cosine = dot）。
+-- 一个 article_id 一行；model 记录生成向量的模型，换模型后按 model 过滤旧行自动失效。
+CREATE TABLE IF NOT EXISTS article_embeddings (
+    article_id TEXT PRIMARY KEY,
+    model      TEXT NOT NULL,
+    dim        INTEGER NOT NULL,
+    vector     BLOB NOT NULL,
+    text_hash  TEXT NOT NULL,       -- sha256(embed_text)[:16]
+    content_hash TEXT,             -- WP7: 复用签名（analysis content_hash）
+    hash_version TEXT,             -- WP7: news-analysis-input-v1
+    preprocess_version TEXT,       -- WP7: 嵌入文本预处理版本
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_embeddings_model ON article_embeddings(model);
+
+-- WP1: legacy/补偿嵌入的 retryable 状态。成功写入 article_embeddings 时删除；
+-- 失败保留 retryable + 退避时间，供有界补偿命令按 article_id/model/preprocess 幂等重试。
+CREATE TABLE IF NOT EXISTS embedding_backfill_state (
+    article_id     TEXT NOT NULL,
+    model          TEXT NOT NULL,
+    preprocess_version TEXT NOT NULL,
+    content_hash   TEXT NOT NULL DEFAULT '',
+    hash_version   TEXT NOT NULL DEFAULT '',
+    status         TEXT NOT NULL DEFAULT 'retryable',
+    attempts       INTEGER NOT NULL DEFAULT 0,
+    last_error_category TEXT NOT NULL DEFAULT '',
+    retry_after_at TEXT,
+    updated_at     TEXT NOT NULL,
+    PRIMARY KEY (article_id, model, preprocess_version)
+);
+
+-- 文章价值分 v2 的版本化记录：存完整维度、证据与引擎信息；analyzed_articles 上的 value_*
+-- 是当前激活版本的物化缓存（读写热路径直接走主表，版本表供审计/回滚/重新校准）。
+CREATE TABLE IF NOT EXISTS article_value_scores (
+    article_id      TEXT NOT NULL,
+    score_version   TEXT NOT NULL,
+    category        TEXT NOT NULL DEFAULT '',
+    value_score     REAL NOT NULL,
+    value_band      TEXT NOT NULL,
+    category_fit    REAL NOT NULL,
+    dimensions_json TEXT NOT NULL DEFAULT '{}',
+    evidence_json   TEXT NOT NULL DEFAULT '{}',
+    reason          TEXT NOT NULL DEFAULT '',
+    engine          TEXT NOT NULL,
+    model           TEXT NOT NULL DEFAULT '',
+    prompt_version  TEXT NOT NULL DEFAULT '',
+    status          TEXT NOT NULL DEFAULT 'ok',
+    computed_at     TEXT NOT NULL,
+    PRIMARY KEY (article_id, score_version)
+);
+CREATE INDEX IF NOT EXISTS idx_value_scores_version_band ON article_value_scores(score_version, value_band);
+
+-- WP2 成本/延迟遥测：物理 LLM HTTP attempt 与逻辑 stage 事件分开持久化。
+-- 不记录 prompt、正文、API key 或请求头；article_ref 是不可逆短哈希，避免高基数或原文泄漏。
+CREATE TABLE IF NOT EXISTS llm_attempts (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at      TEXT NOT NULL,
+    trace_id        TEXT NOT NULL DEFAULT '',
+    job_id          TEXT NOT NULL DEFAULT '',
+    article_ref     TEXT NOT NULL DEFAULT '',
+    stage           TEXT NOT NULL,
+    engine          TEXT NOT NULL DEFAULT 'llm',
+    model_version   TEXT NOT NULL DEFAULT '',
+    provider        TEXT NOT NULL DEFAULT '',
+    operation       TEXT NOT NULL DEFAULT '',
+    prompt_version  TEXT NOT NULL DEFAULT '',
+    attempt         INTEGER NOT NULL DEFAULT 1,
+    duration_ms     INTEGER NOT NULL DEFAULT 0,
+    status          TEXT NOT NULL,
+    http_status     INTEGER,
+    input_chars     INTEGER NOT NULL DEFAULT 0,
+    input_tokens    INTEGER NOT NULL DEFAULT 0,
+    output_tokens   INTEGER NOT NULL DEFAULT 0,
+    cache_hit       INTEGER NOT NULL DEFAULT 0,
+    cache_tokens    INTEGER NOT NULL DEFAULT 0,
+    estimated       INTEGER NOT NULL DEFAULT 0,
+    usage_missing   INTEGER NOT NULL DEFAULT 0,
+    cost            REAL,
+    currency        TEXT NOT NULL DEFAULT '',
+    cost_estimated  INTEGER NOT NULL DEFAULT 0,
+    pricing_version TEXT NOT NULL DEFAULT '',
+    reservation_id  TEXT NOT NULL DEFAULT '',
+    fallback_reason TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_llm_attempts_created ON llm_attempts(created_at);
+CREATE INDEX IF NOT EXISTS idx_llm_attempts_job ON llm_attempts(job_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_llm_attempts_group ON llm_attempts(stage, model_version, created_at);
+
+CREATE TABLE IF NOT EXISTS llm_stage_events (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at      TEXT NOT NULL,
+    trace_id        TEXT NOT NULL DEFAULT '',
+    job_id          TEXT NOT NULL DEFAULT '',
+    article_ref     TEXT NOT NULL DEFAULT '',
+    stage           TEXT NOT NULL,
+    engine          TEXT NOT NULL DEFAULT '',
+    model_version   TEXT NOT NULL DEFAULT '',
+    prompt_version  TEXT NOT NULL DEFAULT '',
+    duration_ms     INTEGER NOT NULL DEFAULT 0,
+    status          TEXT NOT NULL,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    input_chars     INTEGER NOT NULL DEFAULT 0,
+    input_tokens    INTEGER NOT NULL DEFAULT 0,
+    output_tokens   INTEGER NOT NULL DEFAULT 0,
+    cache_hit       INTEGER NOT NULL DEFAULT 0,
+    fallback_reason TEXT NOT NULL DEFAULT '',
+    error_type      TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_llm_stage_events_created ON llm_stage_events(created_at);
+CREATE INDEX IF NOT EXISTS idx_llm_stage_events_stage ON llm_stage_events(stage, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_llm_stage_events_job ON llm_stage_events(job_id, created_at);
+
+-- WP3 入站事件幂等记录：同一 event_id 重放返回既有状态；不存正文/密钥。
+CREATE TABLE IF NOT EXISTS ingest_events (
+    event_id         TEXT PRIMARY KEY,
+    namespace        TEXT NOT NULL,
+    article_id       TEXT NOT NULL,
+    content_hash     TEXT NOT NULL,
+    hash_version     TEXT NOT NULL,
+    input_parts_json TEXT NOT NULL DEFAULT '{}',
+    run_id           TEXT,
+    origin           TEXT,
+    payload_version  INTEGER NOT NULL,
+    source_seq       INTEGER,
+    received_at      TEXT NOT NULL,
+    status           TEXT NOT NULL,      -- accepted | duplicate | superseded | conflict | rejected
+    analysis_run_id  INTEGER,
+    trace_id         TEXT,
+    result_summary   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_ingest_events_article
+  ON ingest_events(namespace, article_id, received_at);
+
+-- WP2 接收端水位：按 (namespace, article_id) 只接受最高有效 outbox_seq 代际。
+CREATE TABLE IF NOT EXISTS ingest_article_seq_state (
+    namespace             TEXT NOT NULL,
+    article_id            TEXT NOT NULL,
+    max_accepted_seq      INTEGER NOT NULL,
+    max_seq_event_id      TEXT NOT NULL,
+    max_seq_content_hash  TEXT NOT NULL,
+    max_seq_hash_version  TEXT NOT NULL,
+    updated_at            TEXT NOT NULL,
+    PRIMARY KEY (namespace, article_id)
+);
+
+-- 单库单 namespace 绑定：全局唯一 identity 行，防止同库被多配置/多入口混写。
+CREATE TABLE IF NOT EXISTS analysis_store_identity (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    namespace TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+-- WP2/WP3 worker 心跳表（WP3 负责写入；readiness 只读判定；最小 DDL 见契约 §6.5）。
+CREATE TABLE IF NOT EXISTS stage_worker_heartbeats (
+    worker_id    TEXT PRIMARY KEY,
+    mode         TEXT NOT NULL DEFAULT 'worker',
+    started_at   TEXT NOT NULL,
+    heartbeat_at TEXT NOT NULL,
+    stopped_at   TEXT,
+    pid          INTEGER,
+    hostname     TEXT,
+    reaper_at    TEXT,
+    last_reaped_requeued INTEGER NOT NULL DEFAULT 0,
+    last_reaped_failed   INTEGER NOT NULL DEFAULT 0,
+    last_error   TEXT NOT NULL DEFAULT ''
+);
+
+-- WP3 跨 worker/跨进程共享并发额度（provider/model/source）。每行占一个 slot，
+-- 事务内原子抢占；进程崩溃后由 expires_at 过期回收。不含密钥/正文。
+CREATE TABLE IF NOT EXISTS concurrency_leases (
+    bucket      TEXT NOT NULL,
+    lease_key   TEXT NOT NULL,
+    slot        INTEGER NOT NULL,
+    owner       TEXT NOT NULL,
+    acquired_at REAL NOT NULL,
+    expires_at  REAL NOT NULL,
+    PRIMARY KEY (bucket, lease_key, slot)
+);
+
+-- WP3 LLM 预算原子预留/结算：仅当配置了硬预算/attempt 上限时写入；
+-- reserved_* 为该次物理请求预留的额度，settle 后保留审计记录。
+CREATE TABLE IF NOT EXISTS llm_budget_reservations (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    reservation_id  TEXT NOT NULL UNIQUE,
+    job_id          TEXT NOT NULL DEFAULT '',
+    day_key         TEXT NOT NULL DEFAULT '',
+    stage           TEXT NOT NULL DEFAULT '',
+    reserved_global REAL NOT NULL DEFAULT 0,
+    reserved_daily  REAL NOT NULL DEFAULT 0,
+    reserved_job    REAL NOT NULL DEFAULT 0,
+    reserved_attempt INTEGER NOT NULL DEFAULT 1,
+    estimated_cost  REAL NOT NULL DEFAULT 0,
+    settled_cost    REAL,
+    currency        TEXT NOT NULL DEFAULT '',
+    pricing_version TEXT NOT NULL DEFAULT '',
+    status          TEXT NOT NULL DEFAULT 'reserved',
+    created_at      TEXT NOT NULL,
+    expires_at      REAL NOT NULL,
+    settled_at      TEXT
+);
+
+-- WP3 持久/共享熔断器状态：冷却后仅一个 probe_owner 可进入 half-open。
+CREATE TABLE IF NOT EXISTS llm_circuit_breakers (
+    breaker_key TEXT PRIMARY KEY,
+    opened_at   REAL,
+    probe_owner TEXT NOT NULL DEFAULT '',
+    probe_until REAL,
+    updated_at  REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS llm_circuit_outcomes (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    breaker_key TEXT NOT NULL,
+    ts          REAL NOT NULL,
+    ok          INTEGER NOT NULL
+);
+
+-- WP3/WP4 输入快照：阶段恢复所需的当前 generation 文章输入（不存密钥/HTTP 头）。
+CREATE TABLE IF NOT EXISTS analysis_article_inputs (
+    namespace         TEXT NOT NULL,
+    article_id        TEXT NOT NULL,
+    content_hash      TEXT NOT NULL,
+    hash_version      TEXT NOT NULL,
+    input_parts_json  TEXT NOT NULL DEFAULT '{}',
+    source            TEXT NOT NULL DEFAULT '',
+    url               TEXT NOT NULL DEFAULT '',
+    title             TEXT NOT NULL DEFAULT '',
+    body              TEXT,
+    body_html         TEXT,
+    published_at      TEXT,
+    published_at_utc  TEXT,
+    timezone          TEXT NOT NULL DEFAULT '',
+    content_length    INTEGER NOT NULL DEFAULT 0,
+    source_updated_at TEXT,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL,
+    PRIMARY KEY (namespace, article_id, content_hash, hash_version)
+);
+CREATE INDEX IF NOT EXISTS idx_article_inputs_article
+  ON analysis_article_inputs(namespace, article_id);
+
+-- WP3 阶段运行/幂等状态（含 WP4 增量列；WP4 只补 worker，不重命名列）。
+CREATE TABLE IF NOT EXISTS analysis_stage_runs (
+    stage_key         TEXT PRIMARY KEY,
+    namespace         TEXT NOT NULL,
+    article_id        TEXT NOT NULL,
+    content_hash      TEXT NOT NULL,
+    hash_version      TEXT NOT NULL,
+    input_parts_json  TEXT NOT NULL DEFAULT '{}',
+    stage             TEXT NOT NULL,
+    stage_version     TEXT NOT NULL,
+    analysis_version  TEXT NOT NULL,
+    stage_input_hash  TEXT NOT NULL,
+    status            TEXT NOT NULL,     -- queued|running|succeeded|failed|retryable|skipped
+    attempt           INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at   TEXT,
+    lease_owner       TEXT,
+    lease_until       TEXT,
+    heartbeat_at      TEXT,
+    engine            TEXT,
+    model             TEXT,
+    prompt_version    TEXT,
+    result_ref        TEXT,
+    error_category    TEXT,
+    error_summary     TEXT,
+    analysis_run_id   INTEGER,
+    trace_id          TEXT,
+    started_at        TEXT,
+    finished_at       TEXT,
+    updated_at        TEXT NOT NULL,
+    created_at        TEXT,
+    queued_at         TEXT,
+    retry_count       INTEGER NOT NULL DEFAULT 0,
+    provider_attempts INTEGER NOT NULL DEFAULT 0,
+    budget_deferrals  INTEGER NOT NULL DEFAULT 0,
+    lease_epoch       INTEGER NOT NULL DEFAULT 0,
+    retry_after_at    TEXT,
+    reuse_of          TEXT,
+    degraded          INTEGER NOT NULL DEFAULT 0,
+    fallback_reason   TEXT NOT NULL DEFAULT '',
+    duration_ms       INTEGER,
+    rule_version      TEXT NOT NULL DEFAULT '',
+    confidence        REAL,
+    UNIQUE(namespace, article_id, content_hash, hash_version, stage, stage_version)
+);
+CREATE INDEX IF NOT EXISTS idx_stage_runs_article
+  ON analysis_stage_runs(namespace, article_id, status);
+CREATE INDEX IF NOT EXISTS idx_stage_runs_reuse
+  ON analysis_stage_runs(namespace, article_id, stage, stage_version, stage_input_hash, status);
+CREATE INDEX IF NOT EXISTS idx_stage_runs_lease
+  ON analysis_stage_runs(status, lease_until);
+
+-- WP3 阶段结果：仅派生输出，不含 prompt、原始正文、密钥。
+CREATE TABLE IF NOT EXISTS analysis_stage_results (
+    stage_key     TEXT PRIMARY KEY,
+    result_json   TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    result_hash   TEXT,
+    updated_at    TEXT
+);
+
+-- WP7 持久阶段缓存：只存 schema 校验通过的派生结果 + engine metadata，
+-- 不存 prompt/正文/密钥；键由 content_hash+stage/version+prompt/model/config 派生。
+CREATE TABLE IF NOT EXISTS stage_cache (
+    cache_key         TEXT PRIMARY KEY,
+    namespace         TEXT NOT NULL DEFAULT 'news',
+    content_hash      TEXT NOT NULL,
+    hash_version      TEXT NOT NULL DEFAULT '',
+    stage             TEXT NOT NULL,
+    stage_version     TEXT NOT NULL,
+    schema_version    TEXT NOT NULL DEFAULT '',
+    prompt_version    TEXT NOT NULL DEFAULT '',
+    model_version     TEXT NOT NULL DEFAULT '',
+    config_hash       TEXT NOT NULL DEFAULT '',
+    stage_input_hash  TEXT NOT NULL DEFAULT '',
+    stage_key_ref     TEXT NOT NULL DEFAULT '',
+    result_json       TEXT NOT NULL,
+    result_hash       TEXT NOT NULL,
+    engine            TEXT NOT NULL DEFAULT '',
+    model             TEXT NOT NULL DEFAULT '',
+    degraded          INTEGER NOT NULL DEFAULT 0,
+    fallback_reason   TEXT NOT NULL DEFAULT '',
+    meta_json         TEXT NOT NULL DEFAULT '{}',
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL,
+    expires_at        TEXT,
+    last_hit_at       TEXT,
+    hit_count         INTEGER NOT NULL DEFAULT 0,
+    size_bytes        INTEGER NOT NULL DEFAULT 0,
+    avoided_tokens_est INTEGER NOT NULL DEFAULT 0
+);
+
+-- 文章与缓存条目的关联：支持按文章撤销/删除、隐私删除与保留期级联清理。
+CREATE TABLE IF NOT EXISTS stage_cache_articles (
+    cache_key    TEXT NOT NULL,
+    namespace    TEXT NOT NULL DEFAULT 'news',
+    article_id   TEXT NOT NULL,
+    content_hash TEXT NOT NULL DEFAULT '',
+    linked_at    TEXT NOT NULL,
+    PRIMARY KEY (cache_key, namespace, article_id)
+);
+
+-- WP7 缓存指标事件（不存 query/正文/密钥，只存事件/原因/耗时/大小）。
+CREATE TABLE IF NOT EXISTS stage_cache_events (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at       TEXT NOT NULL,
+    kind             TEXT NOT NULL DEFAULT 'stage',
+    event            TEXT NOT NULL,
+    reason           TEXT NOT NULL DEFAULT '',
+    stage            TEXT NOT NULL DEFAULT '',
+    cache_key_short  TEXT NOT NULL DEFAULT '',
+    duration_ms      INTEGER NOT NULL DEFAULT 0,
+    size_bytes       INTEGER NOT NULL DEFAULT 0,
+    worker_id        TEXT NOT NULL DEFAULT '',
+    avoided_attempts INTEGER NOT NULL DEFAULT 0,
+    avoided_tokens   INTEGER NOT NULL DEFAULT 0,
+    namespace        TEXT NOT NULL DEFAULT 'news'
+);
+
+-- WP5 query embedding shared cache (cross-worker, SQLite rather than Redis).
+-- Only the derived vector + model/preprocess key hashes are stored; the raw
+-- query text never enters the table or metric rows.
+CREATE TABLE IF NOT EXISTS query_embedding_cache (
+    cache_key          TEXT PRIMARY KEY,
+    namespace          TEXT NOT NULL DEFAULT 'news',
+    embedding_model    TEXT NOT NULL DEFAULT '',
+    embed_model        TEXT NOT NULL DEFAULT '',
+    preprocess_version TEXT NOT NULL DEFAULT '',
+    query_hash         TEXT NOT NULL DEFAULT '',
+    embed_text_hash    TEXT NOT NULL DEFAULT '',
+    vector             BLOB NOT NULL,
+    dim                INTEGER NOT NULL,
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL,
+    expires_at         TEXT NOT NULL,
+    last_hit_at        TEXT,
+    hit_count          INTEGER NOT NULL DEFAULT 0,
+    size_bytes         INTEGER NOT NULL DEFAULT 0
+);
+
+-- WP7 近重复提示：仅记录候选 pair 指标，从不自动合并/删除用户可见文章。
+-- WP6 shadow comparison table: labels/scores/engine versions only, no text/URL/prompt.
+CREATE TABLE IF NOT EXISTS analysis_shadow_results (
+    id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at             TEXT NOT NULL,
+    namespace              TEXT NOT NULL DEFAULT 'news',
+    article_ref            TEXT NOT NULL DEFAULT '',
+    source                 TEXT NOT NULL DEFAULT '',
+    stage                  TEXT NOT NULL,
+    dimension              TEXT NOT NULL DEFAULT '',
+    mode                   TEXT NOT NULL DEFAULT 'shadow',
+    baseline_engine        TEXT NOT NULL DEFAULT '',
+    baseline_version       TEXT NOT NULL DEFAULT '',
+    baseline_prompt_version TEXT NOT NULL DEFAULT '',
+    baseline_confidence    REAL,
+    baseline_label         TEXT NOT NULL DEFAULT '',
+    baseline_value_json    TEXT NOT NULL DEFAULT '{}',
+    candidate_engine       TEXT NOT NULL DEFAULT '',
+    candidate_version      TEXT NOT NULL DEFAULT '',
+    candidate_confidence   REAL,
+    candidate_label        TEXT NOT NULL DEFAULT '',
+    candidate_value_json   TEXT NOT NULL DEFAULT '{}',
+    agree                  INTEGER NOT NULL DEFAULT 0,
+    fallback_reason        TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS near_duplicate_hints (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    namespace             TEXT NOT NULL DEFAULT 'news',
+    article_id            TEXT NOT NULL,
+    candidate_article_id  TEXT NOT NULL,
+    method                TEXT NOT NULL DEFAULT 'simhash64-v1',
+    distance              INTEGER NOT NULL,
+    similarity            REAL NOT NULL,
+    exact_match           INTEGER NOT NULL DEFAULT 0,
+    article_content_hash  TEXT NOT NULL DEFAULT '',
+    candidate_content_hash TEXT NOT NULL DEFAULT '',
+    detected_at           TEXT NOT NULL,
+    UNIQUE(namespace, article_id, candidate_article_id, method)
+);
 """
 
 # --- 两套时间口径：定义必须在使用它们的 DDL 之前 ---------------------------
@@ -298,12 +810,100 @@ CREATE INDEX IF NOT EXISTS idx_analyzed_asc_undated_last ON analyzed_articles(({
 -- (source, 时间) 组合索引：来源筛选和「发布单位 + 时间范围」同时出现时，
 -- 单列 source 索引仍要把命中行全取出来再排序。
 CREATE INDEX IF NOT EXISTS idx_analyzed_source_time ON analyzed_articles(source, {_TIME_EXPR} DESC);
+-- WP8 高频过滤 + 时间排序的表达式复合索引（与 _LIST_ORDERS 的排序键逐字一致）：
+-- 过滤列在左、时间/ID 在右，带过滤的分页可以沿索引顺序扫描并提前 LIMIT，
+-- 不再把命中行全取出来再走 TEMP B-TREE。idx_analyzed_source_time 保留观察，
+-- 不删除旧索引（删除需另行评估写放大与全量查询回归）。
+CREATE INDEX IF NOT EXISTS idx_analyzed_category_time
+  ON analyzed_articles(category, {_TIME_EXPR} DESC, article_id DESC);
+CREATE INDEX IF NOT EXISTS idx_analyzed_source_time_id
+  ON analyzed_articles(source, {_TIME_EXPR} DESC, article_id DESC);
+CREATE INDEX IF NOT EXISTS idx_analyzed_band_time
+  ON analyzed_articles(value_band, {_TIME_EXPR} DESC, article_id DESC);
+CREATE INDEX IF NOT EXISTS idx_analyzed_industry_time
+  ON analyzed_articles(COALESCE(industry, ''), {_TIME_EXPR} DESC, article_id DESC);
 -- 日期筛选按展示用的墙钟日（_DAY_EXPR）比较，与上面的真实时刻不是同一个表达式，
 -- 需要单独的索引，否则带日期过滤的分页要把整表取出来再过筛。
 CREATE INDEX IF NOT EXISTS idx_analyzed_day ON analyzed_articles({_DAY_EXPR} DESC);
 -- 语义相关性排序：表达式必须与 _LIST_ORDERS 的 relevance_score_* 一字不差。
 CREATE INDEX IF NOT EXISTS idx_analyzed_relevance_desc ON analyzed_articles((relevance_score IS NULL), relevance_score DESC, article_id DESC);
 CREATE INDEX IF NOT EXISTS idx_analyzed_relevance_asc ON analyzed_articles((relevance_score IS NULL), relevance_score ASC, article_id ASC);
+-- v2 文章价值分排序/档位筛选（列由 _migrate_columns 在老库补齐）。
+CREATE INDEX IF NOT EXISTS idx_analyzed_value_score_desc ON analyzed_articles((value_score IS NULL), value_score DESC, article_id DESC);
+CREATE INDEX IF NOT EXISTS idx_analyzed_value_score_asc ON analyzed_articles((value_score IS NULL), value_score ASC, article_id ASC);
+CREATE INDEX IF NOT EXISTS idx_analyzed_value_band ON analyzed_articles(value_band);
+-- WP3 freshness / 幂等队列索引（依赖 _migrate_columns 补列后的新列）。
+CREATE INDEX IF NOT EXISTS idx_analyzed_content_hash ON analyzed_articles(content_hash);
+CREATE INDEX IF NOT EXISTS idx_analyzed_state ON analyzed_articles(analysis_state);
+CREATE INDEX IF NOT EXISTS idx_runs_started ON runs(started_at);
+-- WP4 analysis_runs / analysis_jobs 扩展索引（analysis_jobs 新列由 _migrate_columns 补齐）。
+CREATE INDEX IF NOT EXISTS idx_analysis_jobs_run ON analysis_jobs(analysis_run_id);
+CREATE INDEX IF NOT EXISTS idx_analysis_runs_job ON analysis_runs(job_id);
+CREATE INDEX IF NOT EXISTS idx_analysis_runs_status ON analysis_runs(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_analysis_runs_lease ON analysis_runs(status, lease_until);
+CREATE INDEX IF NOT EXISTS idx_analysis_jobs_recovery
+  ON analysis_jobs(status, error_category, retry_after_at);
+CREATE INDEX IF NOT EXISTS idx_embedding_backfill_state_retry
+  ON embedding_backfill_state(status, retry_after_at);
+-- WP6: 语义检索覆盖率 COUNT/JOIN 只需 (model, article_id)；原 idx_embeddings_model(model)
+-- 不含 article_id，必须回表读取含 2KB 向量的整行，5 万行实测 440ms。覆盖索引后同一查询
+-- 降至 ~17ms（EXPLAIN: SEARCH e USING COVERING INDEX）。写入仅多维护一个窄索引。
+CREATE INDEX IF NOT EXISTS idx_embeddings_model_article
+  ON article_embeddings(model, article_id);
+CREATE INDEX IF NOT EXISTS idx_stage_runs_claim
+  ON analysis_stage_runs(status, next_attempt_at, lease_until);
+CREATE INDEX IF NOT EXISTS idx_stage_runs_run_status
+  ON analysis_stage_runs(analysis_run_id, status);
+CREATE INDEX IF NOT EXISTS idx_stage_runs_generation
+  ON analysis_stage_runs(namespace, article_id, content_hash, hash_version, analysis_version, stage, status);
+-- WP2 readiness 常用索引（additive）。
+CREATE INDEX IF NOT EXISTS idx_ingest_events_source_seq
+  ON ingest_events(namespace, article_id, source_seq)
+  WHERE source_seq IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_stage_worker_heartbeats_active
+  ON stage_worker_heartbeats(stopped_at, heartbeat_at);
+CREATE INDEX IF NOT EXISTS idx_stage_runs_status_finished
+  ON analysis_stage_runs(status, finished_at, updated_at);
+CREATE INDEX IF NOT EXISTS idx_ingest_events_status_generation
+  ON ingest_events(status, namespace, article_id, content_hash, hash_version);
+CREATE INDEX IF NOT EXISTS idx_analyzed_analyzed_at ON analyzed_articles(analyzed_at);
+-- WP7 stage cache / metrics / near-duplicate hints indexes (additive).
+CREATE INDEX IF NOT EXISTS idx_stage_cache_expires ON stage_cache(expires_at);
+CREATE INDEX IF NOT EXISTS idx_stage_cache_lru ON stage_cache(last_hit_at, created_at);
+CREATE INDEX IF NOT EXISTS idx_stage_cache_stage ON stage_cache(stage, stage_version);
+CREATE INDEX IF NOT EXISTS idx_stage_cache_articles_article
+  ON stage_cache_articles(namespace, article_id);
+CREATE INDEX IF NOT EXISTS idx_stage_cache_events_created ON stage_cache_events(created_at);
+CREATE INDEX IF NOT EXISTS idx_stage_cache_events_event ON stage_cache_events(event, created_at);
+CREATE INDEX IF NOT EXISTS idx_query_embedding_cache_expires ON query_embedding_cache(expires_at);
+CREATE INDEX IF NOT EXISTS idx_query_embedding_cache_lru ON query_embedding_cache(last_hit_at, created_at);
+CREATE INDEX IF NOT EXISTS idx_query_embedding_cache_model ON query_embedding_cache(embedding_model, preprocess_version);
+CREATE INDEX IF NOT EXISTS idx_query_embedding_cache_namespace ON query_embedding_cache(namespace);
+CREATE INDEX IF NOT EXISTS idx_near_duplicate_hints_article
+  ON near_duplicate_hints(namespace, article_id);
+CREATE INDEX IF NOT EXISTS idx_analysis_shadow_created
+  ON analysis_shadow_results(created_at);
+CREATE INDEX IF NOT EXISTS idx_analysis_shadow_stage
+  ON analysis_shadow_results(stage, created_at);
+CREATE INDEX IF NOT EXISTS idx_analysis_shadow_article
+  ON analysis_shadow_results(article_ref);
+-- WP3 resilience tables (additive): shared concurrency leases, budget reservations,
+-- persistent circuit breaker state/outcomes.
+CREATE INDEX IF NOT EXISTS idx_concurrency_leases_expires
+  ON concurrency_leases(expires_at);
+CREATE INDEX IF NOT EXISTS idx_concurrency_leases_bucket
+  ON concurrency_leases(bucket, lease_key, expires_at);
+CREATE INDEX IF NOT EXISTS idx_budget_reservations_active
+  ON llm_budget_reservations(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_budget_reservations_job
+  ON llm_budget_reservations(job_id, status);
+CREATE INDEX IF NOT EXISTS idx_budget_reservations_day
+  ON llm_budget_reservations(day_key, status);
+CREATE INDEX IF NOT EXISTS idx_llm_circuit_outcomes_key
+  ON llm_circuit_outcomes(breaker_key, ts);
+CREATE INDEX IF NOT EXISTS idx_llm_attempts_reservation
+  ON llm_attempts(reservation_id) WHERE reservation_id <> '';
+CREATE INDEX IF NOT EXISTS idx_idempotency_keys_expires ON idempotency_keys(expires_at);
 """
 
 # init_db 只有 CREATE TABLE IF NOT EXISTS，升级前建好的库不会自动长出新列。
@@ -321,9 +921,99 @@ _ADDED_COLUMNS: tuple[tuple[str, str], ...] = (
     ("relevance_score", "REAL"),
     ("relevance_engine", "TEXT"),
     ("relevance_reason", "TEXT"),
+    ("value_score", "REAL"),
+    ("value_band", "TEXT"),
+    ("category_fit", "REAL"),
+    ("value_engine", "TEXT"),
+    ("value_reason", "TEXT"),
+    ("value_score_version", "TEXT"),
     ("title_norm", "TEXT"),
     ("body_norm", "TEXT"),
+    ("content_hash", "TEXT"),
+    ("hash_version", "TEXT"),
+    ("analysis_version", "TEXT"),
+    ("input_parts_json", "TEXT"),
+    ("source_updated_at", "TEXT"),
+    ("source_run_id", "TEXT"),
+    ("ingested_at", "TEXT"),
+    ("analysis_state", "TEXT NOT NULL DEFAULT 'legacy'"),
+    ("engine_metadata_json", "TEXT"),
 )
+
+# WP3 新表/扩展表列迁移：新表由 SCHEMA_SQL 直接建全；老库（含未来 WP4
+# 对 analysis_stage_runs 的扩展）只补缺列，不修改 PRAGMA user_version。
+_TABLE_ADDED_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "analyzed_articles": _ADDED_COLUMNS,
+    "runs": (
+        ("run_key", "TEXT"),
+        ("trigger", "TEXT"),
+        ("namespace", "TEXT"),
+        ("analysis_version", "TEXT"),
+        ("cursor_from", "TEXT"),
+        ("cursor_to", "TEXT"),
+        ("heartbeat_at", "TEXT"),
+        ("error_category", "TEXT"),
+    ),
+    "analysis_stage_runs": (
+        ("created_at", "TEXT"),
+        ("queued_at", "TEXT"),
+        ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("provider_attempts", "INTEGER NOT NULL DEFAULT 0"),
+        ("budget_deferrals", "INTEGER NOT NULL DEFAULT 0"),
+        ("lease_epoch", "INTEGER NOT NULL DEFAULT 0"),
+        ("retry_after_at", "TEXT"),
+        ("reuse_of", "TEXT"),
+        ("degraded", "INTEGER NOT NULL DEFAULT 0"),
+        ("fallback_reason", "TEXT NOT NULL DEFAULT ''"),
+        ("duration_ms", "INTEGER"),
+        ("rule_version", "TEXT NOT NULL DEFAULT ''"),
+        ("confidence", "REAL"),
+    ),
+    "analysis_stage_results": (
+        ("result_hash", "TEXT"),
+        ("updated_at", "TEXT"),
+    ),
+    "article_embeddings": (
+        ("content_hash", "TEXT"),
+        ("hash_version", "TEXT"),
+        ("preprocess_version", "TEXT"),
+    ),
+    "analysis_jobs": (
+        ("analysis_run_id", "INTEGER"),
+        ("heartbeat_at", "TEXT"),
+        ("retry_after_at", "TEXT"),
+        ("error_category", "TEXT"),
+        ("partial", "INTEGER NOT NULL DEFAULT 0"),
+        ("degraded", "INTEGER NOT NULL DEFAULT 0"),
+        ("progress_json", "TEXT"),
+        ("recovery_attempts", "INTEGER NOT NULL DEFAULT 0"),
+        ("last_recovery_at", "TEXT"),
+        ("enqueue_complete", "INTEGER NOT NULL DEFAULT 1"),
+    ),
+    "ingest_events": (
+        ("source_seq", "INTEGER"),
+    ),
+    "stage_worker_heartbeats": (
+        ("reaper_at", "TEXT"),
+        ("last_reaped_requeued", "INTEGER NOT NULL DEFAULT 0"),
+        ("last_reaped_failed", "INTEGER NOT NULL DEFAULT 0"),
+        ("last_error", "TEXT NOT NULL DEFAULT ''"),
+    ),
+    "llm_attempts": (
+        ("reservation_id", "TEXT NOT NULL DEFAULT ''"),
+        ("provider", "TEXT NOT NULL DEFAULT ''"),
+        ("operation", "TEXT NOT NULL DEFAULT ''"),
+    ),
+    "stage_cache": (
+        ("avoided_tokens_est", "INTEGER NOT NULL DEFAULT 0"),
+    ),
+    "stage_cache_events": (
+        ("worker_id", "TEXT NOT NULL DEFAULT ''"),
+        ("avoided_attempts", "INTEGER NOT NULL DEFAULT 0"),
+        ("avoided_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("namespace", "TEXT NOT NULL DEFAULT 'news'"),
+    ),
+}
 
 
 def _load_json(raw: Any) -> Any:
@@ -341,6 +1031,52 @@ def _now() -> str:
 def _now_iso() -> str:
     """UTC ISO8601（带 Z）：通知要由浏览器解析相对时间，不能丢时区信息。"""
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _now_utc() -> str:
+    """WP4 新表/新列统一时间：RFC3339 UTC 带毫秒 Z（字符串字典序即时间序）。"""
+    return analysis_contract.format_utc()
+
+
+# --- WP3 fix M3: unified paused-job contract -------------------------------
+PAUSED_JOB_CATEGORIES = ("circuit_open", "budget", "kill_switch")
+PAUSED_JOB_ERROR_PREFIXES = ("LLMCircuitOpen", "LLMBudgetExceeded", "LLMKillSwitch")
+PAUSED_ERROR_PREFIX_MAP = {
+    "circuit_open": "LLMCircuitOpen",
+    "budget": "LLMBudgetExceeded",
+    "kill_switch": "LLMKillSwitch",
+}
+
+
+def is_paused_job(status: Any, error: Any = "", error_category: Any = "") -> bool:
+    """Single paused-job predicate shared by projection/recovery/resume/stale cleanup."""
+    if str(status or "") != "queued":
+        return False
+    category = str(error_category or "")
+    message = str(error or "")
+    return category in PAUSED_JOB_CATEGORIES or message.startswith(
+        PAUSED_JOB_ERROR_PREFIXES
+    )
+
+
+def is_auto_recoverable_paused_job(
+    status: Any, error: Any = "", error_category: Any = ""
+) -> bool:
+    """Auto-resume applies to budget/circuit pause only; kill switch is manual."""
+    if not is_paused_job(status, error, error_category):
+        return False
+    category = str(error_category or "")
+    message = str(error or "")
+    if category == "kill_switch" or message.startswith("LLMKillSwitch"):
+        return False
+    return True
+
+
+def pause_error_prefix(error_category: Any) -> str:
+    return PAUSED_ERROR_PREFIX_MAP.get(str(error_category or ""), "")
+
+
+_UNSET = object()
 
 
 def _ensure_norm_func(conn: sqlite3.Connection) -> None:
@@ -405,12 +1141,26 @@ def init_db(db_path: Path) -> None:
             # 8 个 uvicorn worker 会同时首次启动：必须先拿 SQLite 写锁，再读列名并
             # ALTER，否则多个进程同时读到旧 schema，后到的进程会 duplicate column。
             _migrate_columns(conn)
+            _backfill_ingest_seq_state(conn)
             _ensure_norm_version(conn)
             # 回填按块独立加写锁：大库首次启动时不能把全表扫描塞进 ALTER 的写锁，
             # 否则其他 worker 会在 busy_timeout 内等不到锁。
             _backfill_norms(conn)
             conn.executescript(_POST_MIGRATION_SQL)
             conn.commit()
+            try:
+                namespace_guard.ensure_namespace_binding(
+                    conn, analysis_contract.configured_namespace()
+                )
+            except namespace_guard.NamespaceBindingError as exc:
+                if exc.readonly and exc.reason == namespace_guard.REASON_MISSING:
+                    LOG.error(
+                        "数据库只读且 namespace 尚未绑定（%s）：读服务继续，写操作 fail-closed；"
+                        "请先在可写副本完成迁移。",
+                        exc.reason,
+                    )
+                    return
+                raise
         except sqlite3.OperationalError as exc:
             # init_db 在 lifespan 里，异常冒泡会让整个服务起不来。只读部署是合法形态
             # （库文件只读挂载）：schema 齐全时 DDL 全是空操作，实测
@@ -423,6 +1173,8 @@ def init_db(db_path: Path) -> None:
             if not is_readonly_error(exc):
                 raise
             missing = _missing_schema(conn)
+            identity_missing = f"表 {namespace_guard.IDENTITY_TABLE}"
+            missing = [item for item in missing if item != identity_missing]
             if missing:
                 LOG.error(
                     "数据库只读且 schema 落后，缺少 %s：无法提供服务。"
@@ -442,18 +1194,96 @@ def init_db(db_path: Path) -> None:
                 raise RuntimeError(
                     "只读数据库检索归一版本落后，请先以可写方式启动一次完成重建"
                 ) from exc
+            if identity_missing in _missing_schema(conn):
+                LOG.error(
+                    "只读旧库缺少 %s：readiness 将报告 %s，请先在可写副本升级。",
+                    namespace_guard.IDENTITY_TABLE,
+                    namespace_guard.REASON_MISSING,
+                )
             LOG.debug("数据库只读，跳过 schema 初始化：%s", exc)
             return
 
 
-def _missing_columns(conn: sqlite3.Connection) -> list[str]:
+def _backfill_ingest_seq_state(conn: sqlite3.Connection) -> None:
+    """幂等回填 WP2 水位表：仅当库里已存在带 source_seq 的 accepted/duplicate 行。
+
+    正常旧库引用升级后 source_seq 全为 NULL，探测即早退（只读部署不写任何字节）。
+    每个 (namespace, article_id) 取最高 source_seq 的事件写入水位；已有水位不覆盖。
+    """
+    try:
+        probe = conn.execute(
+            "SELECT 1 FROM ingest_events e"
+            " WHERE e.source_seq IS NOT NULL"
+            " AND e.status IN ('accepted','duplicate')"
+            " AND e.source_seq = ("
+            "   SELECT MAX(e2.source_seq) FROM ingest_events e2"
+            "   WHERE e2.namespace = e.namespace AND e2.article_id = e.article_id"
+            "   AND e2.source_seq IS NOT NULL"
+            "   AND e2.status IN ('accepted','duplicate')"
+            " )"
+            " AND NOT EXISTS ("
+            "   SELECT 1 FROM ingest_article_seq_state s"
+            "   WHERE s.namespace = e.namespace AND s.article_id = e.article_id"
+            " )"
+            " LIMIT 1"
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return
+    if probe is None:
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        rows = conn.execute(
+            "SELECT e.namespace, e.article_id, e.source_seq, e.event_id,"
+            " e.content_hash, e.hash_version, e.received_at"
+            " FROM ingest_events e"
+            " WHERE e.source_seq IS NOT NULL AND e.status IN ('accepted','duplicate')"
+            " AND e.source_seq = ("
+            "   SELECT MAX(e2.source_seq) FROM ingest_events e2"
+            "   WHERE e2.namespace = e.namespace AND e2.article_id = e.article_id"
+            "   AND e2.source_seq IS NOT NULL"
+            "   AND e2.status IN ('accepted','duplicate')"
+            " )"
+            " ORDER BY e.rowid ASC"
+        ).fetchall()
+        for row in rows:
+            conn.execute(
+                "INSERT OR IGNORE INTO ingest_article_seq_state"
+                " (namespace, article_id, max_accepted_seq, max_seq_event_id,"
+                "  max_seq_content_hash, max_seq_hash_version, updated_at)"
+                " VALUES (?,?,?,?,?,?,?)",
+                (
+                    row["namespace"],
+                    row["article_id"],
+                    int(row["source_seq"]),
+                    row["event_id"],
+                    row["content_hash"],
+                    row["hash_version"],
+                    row["received_at"] or _now_utc(),
+                ),
+            )
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def _missing_columns(
+    conn: sqlite3.Connection, table: str = "analyzed_articles"
+) -> list[str]:
     """现有 schema 还缺哪些 _ADDED_COLUMNS 里的列。
 
     只读库上 ALTER 必然失败，所以「跳过迁移继续只读服务」必须先证明 schema 齐全，
     否则检索会在请求期才炸 `no such column`（健康检查却是绿的）。
     """
-    existing = {row["name"] for row in conn.execute("PRAGMA table_info(analyzed_articles)")}
-    return [column for column, _ in _ADDED_COLUMNS if column not in existing]
+    if table not in _TABLE_ADDED_COLUMNS:
+        return []
+    existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+    return [
+        f"{table}.{column}"
+        for column, _ in _TABLE_ADDED_COLUMNS[table]
+        if column not in existing
+    ]
 
 
 # 建表语句里的表名：`CREATE TABLE IF NOT EXISTS xxx (`。只从 SCHEMA_SQL 取，不另立一份
@@ -462,13 +1292,25 @@ _SCHEMA_TABLES: tuple[str, ...] = tuple(
     re.findall(r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+(\w+)", SCHEMA_SQL, re.IGNORECASE)
 )
 
+# 必需索引同样从 _POST_MIGRATION_SQL 取，不另立第二份清单：新增索引忘记同步校验
+# 时只读部署会静默带病（索引缺失→TEMP B-TREE/全表扫描），这里让校验自动覆盖。
+_REQUIRED_INDEXES: tuple[str, ...] = tuple(
+    re.findall(
+        r"CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+(\w+)",
+        _POST_MIGRATION_SQL,
+        re.IGNORECASE,
+    )
+)
+
 
 def _missing_schema(conn: sqlite3.Connection) -> list[str]:
-    """只读库上还缺哪些表 / 列。
+    """只读库上还缺哪些表 / 列 / 必需索引。
 
     只检查列是不够的：缺表时 `CREATE TABLE IF NOT EXISTS` 同样要写，只读下会抛，
     而旧实现只看 analyzed_articles 的列就直接放行——随后查询 `sites` 报
     `no such table`，和缺列一样把故障推迟到请求期。
+    缺索引不会让查询报错，只会退化成全表扫描/TEMP B-TREE（性能静默劣化）；
+    只读部署无法在启动时 CREATE INDEX，所以必须像缺列一样快速失败并指出索引名。
     """
     missing: list[str] = []
     existing_tables = {
@@ -476,8 +1318,16 @@ def _missing_schema(conn: sqlite3.Connection) -> list[str]:
         for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
     }
     missing.extend(f"表 {table}" for table in _SCHEMA_TABLES if table not in existing_tables)
-    if "analyzed_articles" in existing_tables:
-        missing.extend(f"列 {column}" for column in _missing_columns(conn))
+    for table in _TABLE_ADDED_COLUMNS:
+        if table in existing_tables:
+            missing.extend(f"列 {column}" for column in _missing_columns(conn, table))
+    existing_indexes = {
+        row["name"]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
+    }
+    missing.extend(
+        f"索引 {name}" for name in _REQUIRED_INDEXES if name not in existing_indexes
+    )
     return missing
 
 
@@ -493,12 +1343,17 @@ def _migrate_columns(conn: sqlite3.Connection) -> None:
     """
     conn.execute("BEGIN IMMEDIATE")
     try:
-        existing = {row["name"] for row in conn.execute("PRAGMA table_info(analyzed_articles)")}
-        for column, decl in _ADDED_COLUMNS:
-            if column in existing:
+        for table, columns in _TABLE_ADDED_COLUMNS.items():
+            existing = {
+                row["name"] for row in conn.execute(f"PRAGMA table_info({table})")
+            }
+            if not existing:
                 continue
-            conn.execute(f"ALTER TABLE analyzed_articles ADD COLUMN {column} {decl}")
-            LOG.info("已为 analyzed_articles 补列: %s", column)
+            for column, decl in columns:
+                if column in existing:
+                    continue
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+                LOG.info("已为 %s 补列: %s", table, column)
         conn.commit()
     except BaseException:
         conn.rollback()
@@ -609,9 +1464,12 @@ def save_analysis(
     relevance_score: float | None = None,
     relevance_engine: str = "",
     relevance_reason: str = "",
+    value_result: dict[str, Any] | None = None,
     body: str | None = None,
     body_html: str | None = None,
+    engine_metadata: dict[str, Any] | None = None,
     commit: bool = True,
+    namespace: str | None = None,
 ) -> None:
     """Replace any previous analysis for this article (idempotent re-runs).
 
@@ -619,7 +1477,15 @@ def save_analysis(
     不能让同一批里已经写好的文章被调用方的下一次 commit 连带回滚。
     commit=False 供批量事务使用，由调用方统一提交。
     """
+    namespace_guard.ensure_namespace_binding(
+        conn, namespace if namespace is not None else analysis_contract.configured_namespace()
+    )
     body_html = html_sanitize.sanitize_body_html(body_html)
+    engine_metadata_json = (
+        json.dumps(engine_metadata, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        if engine_metadata is not None
+        else None
+    )
     now = _now()
     # SAVEPOINT 在无外层事务时是“最外层”，RELEASE 会立即提交；
     # commit=False 的批量场景必须先显式开事务，否则批量提交退化为逐篇提交。
@@ -651,8 +1517,25 @@ def save_analysis(
             relevance_reason=relevance_reason,
             body=body,
             body_html=body_html,
+            engine_metadata_json=engine_metadata_json,
             now=now,
         )
+        if value_result is not None:
+            # 价值分 v2 与文章分析在同一 SAVEPOINT 内落库（版本表 + 主表物化列）。
+            save_value_score(conn, article_id=article_id, result=value_result, commit=False)
+        else:
+            # 重分析未产出 v2（评分异常/本次未计算）：清掉当前版本与物化列，避免旧价值分
+            # 挂到新正文/新分类上；旧 relevance_* 不动，下次 backfill-value 会重算缺失项。
+            conn.execute(
+                "DELETE FROM article_value_scores WHERE article_id = ? AND score_version = ?",
+                (article_id, VALUE_SCORE_VERSION),
+            )
+            conn.execute(
+                "UPDATE analyzed_articles SET value_score = NULL, value_band = NULL,"
+                " category_fit = NULL, value_engine = NULL, value_reason = NULL,"
+                " value_score_version = NULL WHERE article_id = ?",
+                (article_id,),
+            )
     except Exception:
         conn.execute("ROLLBACK TO save_analysis")
         conn.execute("RELEASE save_analysis")
@@ -661,6 +1544,58 @@ def save_analysis(
         conn.execute("RELEASE save_analysis")
         if commit:
             conn.commit()
+
+
+def merge_engine_metadata(
+    conn: sqlite3.Connection,
+    *,
+    article_id: str,
+    stage: str,
+    metadata: dict[str, Any],
+    commit: bool = False,
+) -> bool:
+    """Merge one stage's traceability metadata into analyzed_articles.
+
+    Used by backfill paths so formal engine columns and engine_metadata_json stay
+    consistent; other stages/dimensions are preserved.
+    """
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
+    row = conn.execute(
+        "SELECT engine_metadata_json FROM analyzed_articles WHERE article_id = ?",
+        (article_id,),
+    ).fetchone()
+    if row is None:
+        return False
+    raw = row["engine_metadata_json"] if "engine_metadata_json" in row.keys() else row[0]
+    try:
+        parsed = json.loads(raw) if raw else {}
+    except (TypeError, ValueError):
+        parsed = {}
+    if not isinstance(parsed, dict):
+        parsed = {}
+    if stage == "classify" and isinstance(metadata, dict):
+        # Drop legacy flat category/industry keys so they cannot contradict
+        # the dimension-scoped classify metadata written below.
+        parsed.pop("category", None)
+        parsed.pop("industry", None)
+        existing = parsed.get("classify")
+        dims = dict(existing) if isinstance(existing, dict) else {}
+        for dim, value in metadata.items():
+            if isinstance(value, dict):
+                dims[str(dim)] = value
+        parsed["classify"] = dims
+    else:
+        parsed[stage] = dict(metadata) if isinstance(metadata, dict) else metadata
+    conn.execute(
+        "UPDATE analyzed_articles SET engine_metadata_json = ? WHERE article_id = ?",
+        (
+            json.dumps(parsed, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+            article_id,
+        ),
+    )
+    if commit:
+        conn.commit()
+    return True
 
 
 def _replace_analysis(
@@ -688,6 +1623,7 @@ def _replace_analysis(
     relevance_reason: str,
     body: str | None,
     body_html: str | None,
+    engine_metadata_json: str | None,
     now: str,
 ) -> None:
     title_norm = search_mod._norm(title or "")
@@ -700,8 +1636,8 @@ def _replace_analysis(
              category, category_confidence, category_engine,
              industry, industry_confidence, industry_engine,
              relevance_score, relevance_engine, relevance_reason,
-             tag_engine, extract_engine, analyzed_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+             tag_engine, extract_engine, analyzed_at, engine_metadata_json)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(article_id) DO UPDATE SET
             source=excluded.source, url=excluded.url, title=excluded.title,
             published_at=excluded.published_at, published_at_utc=excluded.published_at_utc,
@@ -725,14 +1661,17 @@ def _replace_analysis(
             relevance_engine    = COALESCE(NULLIF(excluded.relevance_engine, ''), analyzed_articles.relevance_engine),
             relevance_reason    = COALESCE(NULLIF(excluded.relevance_reason, ''), analyzed_articles.relevance_reason),
             tag_engine=excluded.tag_engine,
-            extract_engine=excluded.extract_engine, analyzed_at=excluded.analyzed_at
+            extract_engine=excluded.extract_engine, analyzed_at=excluded.analyzed_at,
+            engine_metadata_json=COALESCE(
+                excluded.engine_metadata_json, analyzed_articles.engine_metadata_json
+            )
         """,
         (article_id, source, url, title, published_at, published_at_utc,
          content_length, body, body_html, title_norm, body_norm,
          category or None, category_confidence, category_engine,
          industry or None, industry_confidence, industry_engine,
          relevance_score, relevance_engine or None, relevance_reason or None,
-         tag_engine, extract_engine, now),
+         tag_engine, extract_engine, now, engine_metadata_json),
     )
     conn.execute("DELETE FROM article_tags WHERE article_id = ?", (article_id,))
     conn.executemany(
@@ -781,6 +1720,7 @@ def analyzed_categories(conn: sqlite3.Connection) -> dict[str, str]:
 
 
 def record_run_start(conn: sqlite3.Connection, mode: str) -> int:
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     cur = conn.execute("INSERT INTO runs (started_at, mode) VALUES (?,?)", (_now(), mode))
     conn.commit()
     # lastrowid 在 sqlite3 的类型存根里是 int | None；INSERT 成功后必然有值。
@@ -798,6 +1738,7 @@ def record_run_finish(
     errors: int,
     detail: str = "",
 ) -> None:
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     conn.execute(
         "UPDATE runs SET finished_at=?, scanned=?, analyzed=?, skipped=?, errors=?, detail=? WHERE id=?",
         (_now(), scanned, analyzed, skipped, errors, detail[:2000], run_id),
@@ -809,6 +1750,7 @@ def record_run_finish(
 def create_analysis_job(
     conn: sqlite3.Connection, *, job_id: str, payload: dict[str, Any], commit: bool = True
 ) -> None:
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     conn.execute(
         "INSERT INTO analysis_jobs (id, status, payload, created_at) VALUES (?,?,?,?)",
         (job_id, "queued", json.dumps(payload, ensure_ascii=False, sort_keys=True), _now()),
@@ -826,7 +1768,19 @@ def update_analysis_job(
     error: str | None = None,
     started: bool = False,
     finished: bool = False,
-) -> None:
+    analysis_run_id: int | None = None,
+    heartbeat: bool = False,
+    retry_after_at: str | None | object = _UNSET,
+    error_category: str | None = None,
+    partial: bool | None = None,
+    degraded: bool | None = None,
+    progress: dict[str, Any] | None = None,
+    recovery_attempts: int | None = None,
+    last_recovery_at: str | None | object = _UNSET,
+    enqueue_complete: int | None = None,
+    allowed_statuses: tuple[str, ...] | None = None,
+    commit: bool = True,
+) -> bool:
     sets: list[str] = []
     args: list[Any] = []
     if status is not None:
@@ -844,11 +1798,48 @@ def update_analysis_job(
     if finished:
         sets.append("finished_at = ?")
         args.append(_now())
+    if analysis_run_id is not None:
+        sets.append("analysis_run_id = ?")
+        args.append(int(analysis_run_id))
+    if heartbeat:
+        sets.append("heartbeat_at = ?")
+        args.append(_now_utc())
+    if retry_after_at is not _UNSET:
+        sets.append("retry_after_at = ?")
+        args.append(None if retry_after_at in (None, "") else str(retry_after_at))
+    if error_category is not None:
+        sets.append("error_category = ?")
+        args.append(error_category or None)
+    if partial is not None:
+        sets.append("partial = ?")
+        args.append(1 if partial else 0)
+    if degraded is not None:
+        sets.append("degraded = ?")
+        args.append(1 if degraded else 0)
+    if progress is not None:
+        sets.append("progress_json = ?")
+        args.append(json.dumps(progress, ensure_ascii=False, sort_keys=True))
+    if recovery_attempts is not None:
+        sets.append("recovery_attempts = ?")
+        args.append(int(recovery_attempts))
+    if last_recovery_at is not _UNSET:
+        sets.append("last_recovery_at = ?")
+        args.append(last_recovery_at or None)
+    if enqueue_complete is not None:
+        sets.append("enqueue_complete = ?")
+        args.append(int(enqueue_complete))
     if not sets:
-        return
+        return False
+    where = "id = ?"
     args.append(job_id)
-    conn.execute(f"UPDATE analysis_jobs SET {', '.join(sets)} WHERE id = ?", args)
-    conn.commit()
+    if allowed_statuses:
+        placeholders = ",".join("?" for _ in allowed_statuses)
+        where += f" AND status IN ({placeholders})"
+        args.extend(allowed_statuses)
+    cur = conn.execute(f"UPDATE analysis_jobs SET {', '.join(sets)} WHERE {where}", args)
+    if commit:
+        conn.commit()
+    return cur.rowcount > 0
 
 
 def _job_row(row: sqlite3.Row) -> dict[str, Any]:
@@ -859,19 +1850,223 @@ def _job_row(row: sqlite3.Row) -> dict[str, Any]:
     return item
 
 
-def get_analysis_job(conn: sqlite3.Connection, job_id: str) -> dict[str, Any] | None:
+def _enrich_jobs(
+    conn: sqlite3.Connection, jobs: list[dict[str, Any]], *, max_attempts: int = 3
+) -> list[dict[str, Any]]:
+    """Append WP4 compatibility fields in batch (runs IN + stages IN, no per-job N+1)."""
+    if not jobs:
+        return []
+    items: list[dict[str, Any]] = []
+    base_progress: list[dict[str, Any] | None] = []
+    attempts_default: dict[str, Any] = {
+        "max_attempts": int(max_attempts),
+        "max_retry_count": 0,
+        "total_retries": 0,
+        "provider_attempts": 0,
+        "budget_deferrals": 0,
+    }
+    run_ids: list[int] = []
+    for row in jobs:
+        item = dict(row)
+        raw_progress = item.pop("progress_json", None)
+        progress_payload: dict[str, Any] | None = None
+        if raw_progress:
+            try:
+                parsed = json.loads(raw_progress)
+                if isinstance(parsed, dict):
+                    progress_payload = parsed
+            except (TypeError, ValueError):
+                progress_payload = None
+        item.setdefault("analysis_run_id", None)
+        item.setdefault("heartbeat_at", None)
+        item.setdefault("retry_after_at", None)
+        item.setdefault("error_category", None)
+        item.setdefault("run_uid", None)
+        item["partial"] = bool(item.get("partial"))
+        item["degraded"] = bool(item.get("degraded"))
+        run_id = item.get("analysis_run_id")
+        if run_id is not None:
+            run_ids.append(int(run_id))
+        items.append(item)
+        base_progress.append(progress_payload)
+    run_map: dict[int, sqlite3.Row] = {}
+    if run_ids:
+        unique_runs = sorted(set(run_ids))
+        placeholders = ",".join("?" for _ in unique_runs)
+        try:
+            for run in conn.execute(
+                "SELECT id, run_uid, heartbeat_at, error_category, retry_after_at"
+                f" FROM analysis_runs WHERE id IN ({placeholders})",
+                tuple(unique_runs),
+            ).fetchall():
+                run_map[int(run["id"])] = run
+        except sqlite3.Error:
+            run_map = {}
+    progress_map: dict[int, dict[str, Any]] = {}
+    if run_ids:
+        try:
+            from app import stage_queue
+
+            progress_map = stage_queue.load_run_progress_many(
+                conn, run_ids, max_attempts=max_attempts
+            )
+        except Exception:
+            progress_map = {}
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    for item, initial_progress in zip(items, base_progress, strict=True):
+        progress_payload = initial_progress
+        attempts_payload = {**attempts_default, "by_category": {}}
+        run_id = item.get("analysis_run_id")
+        info: dict[str, Any] | None = None
+        if run_id is not None:
+            run = run_map.get(int(run_id))
+            if run is not None:
+                item["run_uid"] = run["run_uid"]
+                if item.get("heartbeat_at") is None:
+                    item["heartbeat_at"] = run["heartbeat_at"]
+                if not item.get("error_category"):
+                    item["error_category"] = run["error_category"]
+                if item.get("retry_after_at") is None and run["retry_after_at"]:
+                    item["retry_after_at"] = run["retry_after_at"]
+            info = progress_map.get(int(run_id))
+            if info and info.get("total", 0) > 0:
+                progress_payload = info["progress"]
+                attempts_payload = info["attempts"]
+                prog = info["progress"]
+                if int(prog.get("failed") or 0) > 0 and (
+                    int(prog.get("succeeded") or 0) + int(prog.get("skipped") or 0)
+                ) > 0:
+                    item["partial"] = True
+                if int(info.get("degraded") or 0) > 0:
+                    item["degraded"] = True
+                if item.get("retry_after_at") is None:
+                    item["retry_after_at"] = info.get("retry_after_at")
+        item["progress"] = progress_payload
+        item["attempts"] = attempts_payload
+        job_status = str(item.get("status") or "")
+        job_error = str(item.get("error") or "")
+        job_category = str(item.get("error_category") or "")
+        paused = is_paused_job(job_status, job_error, job_category)
+        derived_from = "job_row"
+        projection_paused = False
+        if job_status == "cancelled":
+            if info and int(info.get("total") or 0) > 0:
+                derived_from = "stage_queue"
+            projection_state = "cancelled"
+        elif info and int(info.get("total") or 0) > 0:
+            # WP3 fix S1: durable stage facts take priority over a stale paused job row.
+            derived_from = "stage_queue"
+            prog = info.get("progress") or {}
+            running = int(prog.get("running") or 0)
+            pending = int(prog.get("queued") or 0) + int(prog.get("retryable") or 0)
+            failed_stages = int(prog.get("failed") or 0)
+            cancelled_stages = int(prog.get("cancelled") or 0)
+            done_stages = int(prog.get("succeeded") or 0) + int(prog.get("skipped") or 0)
+            if running > 0:
+                projection_state = "running"
+            elif pending > 0:
+                if paused:
+                    projection_state = "paused"
+                    projection_paused = True
+                else:
+                    projection_state = "queued"
+            elif failed_stages > 0:
+                projection_state = "partial" if done_stages > 0 else "failed"
+            elif cancelled_stages > 0:
+                projection_state = "cancelled"
+            elif int(info.get("degraded") or 0) > 0:
+                projection_state = "degraded"
+            else:
+                projection_state = "succeeded"
+        elif paused:
+            projection_state = "paused"
+            projection_paused = True
+        elif job_status == "succeeded":
+            if item.get("partial"):
+                projection_state = "partial"
+            elif item.get("degraded"):
+                projection_state = "degraded"
+            else:
+                projection_state = "succeeded"
+        elif job_status == "failed":
+            projection_state = "failed"
+        elif job_status == "running":
+            projection_state = "running"
+        else:
+            projection_state = "queued"
+        item["projection"] = {
+            "state": projection_state,
+            "derived_from": derived_from,
+            "partial": bool(item.get("partial")) or projection_state == "partial",
+            "degraded": bool(item.get("degraded")) or projection_state == "degraded",
+            "paused": projection_paused,
+            "retry_after_at": item.get("retry_after_at"),
+            "next_retry_at": (info or {}).get("retry_after_at"),
+            "stage_counts": (progress_payload or {}).get("by_stage") if progress_payload else None,
+            "progress": progress_payload,
+        }
+        retry_after_seconds: int | None = None
+        retry_at = item.get("retry_after_at")
+        if retry_at:
+            parsed_time = analysis_contract.parse_utc(retry_at)
+            if parsed_time is not None:
+                delta = (parsed_time - now_utc).total_seconds()
+                retry_after_seconds = max(0, int(math.ceil(delta)))
+        item["retry_after_seconds"] = retry_after_seconds
+    return items
+
+
+def _enrich_job(
+    conn: sqlite3.Connection, row: dict[str, Any], *, max_attempts: int = 3
+) -> dict[str, Any]:
+    return _enrich_jobs(conn, [row], max_attempts=max_attempts)[0]
+
+
+def get_analysis_job(
+    conn: sqlite3.Connection, job_id: str, *, max_attempts: int = 3
+) -> dict[str, Any] | None:
     row = conn.execute("SELECT * FROM analysis_jobs WHERE id = ?", (job_id,)).fetchone()
-    return _job_row(row) if row is not None else None
+    return _enrich_job(conn, _job_row(row), max_attempts=max_attempts) if row is not None else None
 
 
-def list_analysis_jobs(conn: sqlite3.Connection, limit: int = 20) -> list[dict[str, Any]]:
+JOB_STATUSES = ("queued", "running", "succeeded", "failed", "cancelled")
+
+
+def list_analysis_jobs_page(
+    conn: sqlite3.Connection,
+    limit: int = 20,
+    *,
+    offset: int = 0,
+    status: str | None = None,
+    max_attempts: int = 3,
+) -> tuple[list[dict[str, Any]], int]:
+    where = ""
+    args: list[Any] = []
+    if status:
+        where = "WHERE status = ?"
+        args.append(status)
+    total = int(
+        conn.execute(f"SELECT COUNT(*) FROM analysis_jobs {where}", args).fetchone()[0]
+    )
     rows = conn.execute(
-        "SELECT * FROM analysis_jobs ORDER BY created_at DESC LIMIT ?", (limit,)
+        f"SELECT * FROM analysis_jobs {where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+        [*args, limit, offset],
     ).fetchall()
-    return [_job_row(r) for r in rows]
+    return _enrich_jobs(conn, [_job_row(r) for r in rows], max_attempts=max_attempts), total
 
 
-def find_active_job(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, Any] | None:
+def list_analysis_jobs(
+    conn: sqlite3.Connection, limit: int = 20, *, max_attempts: int = 3
+) -> list[dict[str, Any]]:
+    items, _ = list_analysis_jobs_page(
+        conn, limit, offset=0, status=None, max_attempts=max_attempts
+    )
+    return items
+
+
+def find_active_job(
+    conn: sqlite3.Connection, payload: dict[str, Any], *, max_attempts: int = 3
+) -> dict[str, Any] | None:
     """Same-parameter queued/running job reuse: double-clicking POST must not burn tokens twice."""
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     row = conn.execute(
@@ -879,7 +2074,7 @@ def find_active_job(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[s
         " ORDER BY created_at LIMIT 1",
         (raw,),
     ).fetchone()
-    return _job_row(row) if row is not None else None
+    return _enrich_job(conn, _job_row(row), max_attempts=max_attempts) if row is not None else None
 
 
 def count_active_analysis_jobs(conn: sqlite3.Connection) -> int:
@@ -902,7 +2097,8 @@ def mark_stale_jobs_failed(
     拿不到 → 所属进程还活着 → 跳过。
     """
     rows = conn.execute(
-        "SELECT id FROM analysis_jobs WHERE status IN ('queued','running')"
+        "SELECT id, status, error, error_category, analysis_run_id FROM analysis_jobs"
+        " WHERE status IN ('queued','running')"
     ).fetchall()
     if not rows:
         return 0
@@ -917,6 +2113,10 @@ def mark_stale_jobs_failed(
     marked = 0
     for row in rows:
         job_id = row["id"]
+        # 预算 hard limit 主动暂停的作业保留可恢复的 queued 状态：不是崩溃遗留，
+        # 进程重启时不应被 stale 回收改成 failed（等预算恢复后由恢复流程续跑）。
+        if is_paused_job(row["status"], row["error"], row["error_category"]):
+            continue
         lease = job_lease_lock(lease_dir, job_id)
         if not lease.acquire(blocking=False):
             continue
@@ -927,11 +2127,166 @@ def mark_stale_jobs_failed(
                 " WHERE id=? AND status IN ('queued','running')",
                 (_now(), job_id),
             )
+            if cur.rowcount and row["analysis_run_id"] is not None:
+                stamp = _now_utc()
+                conn.execute(
+                    "UPDATE analysis_runs SET status='failed',"
+                    " finished_at=COALESCE(finished_at, ?),"
+                    " error_category=COALESCE(NULLIF(error_category,''),'legacy_job_failed'),"
+                    " error_summary=COALESCE(NULLIF(error_summary,''),'stale legacy job'),"
+                    " retry_after_at=NULL, lease_owner=NULL, lease_until=NULL, updated_at=?"
+                    " WHERE id=? AND status IN ('queued','running')",
+                    (stamp, stamp, int(row["analysis_run_id"])),
+                )
             conn.commit()
             marked += int(cur.rowcount)
         finally:
             lease.release()
     return marked
+
+
+# ------------------------------------------------------------------ WP4 analysis_runs
+def create_analysis_run(
+    conn: sqlite3.Connection,
+    *,
+    trigger: str,
+    namespace: str = "news",
+    job_id: str | None = None,
+    legacy_run_id: int | None = None,
+    mode: str = "",
+    analysis_version: str = "",
+    params: dict[str, Any] | None = None,
+    status: str = "queued",
+    trigger_ref: str | None = None,
+    run_uid: str | None = None,
+    now: str | None = None,
+    commit: bool = True,
+) -> int:
+    """Insert an analysis_runs ledger row and return its integer id."""
+    namespace_guard.ensure_namespace_binding(conn, namespace)
+    created = now or _now_utc()
+    uid = run_uid or uuid.uuid4().hex
+    cur = conn.execute(
+        "INSERT INTO analysis_runs (run_uid, job_id, legacy_run_id, namespace, trigger,"
+        " trigger_ref, mode, analysis_version, params_json, status, created_at, updated_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            uid,
+            job_id,
+            legacy_run_id,
+            namespace,
+            trigger,
+            trigger_ref,
+            mode,
+            analysis_version,
+            json.dumps(params or {}, ensure_ascii=False, sort_keys=True),
+            status,
+            created,
+            created,
+        ),
+    )
+    if commit:
+        conn.commit()
+    assert cur.lastrowid is not None
+    return int(cur.lastrowid)
+
+
+def get_analysis_run(
+    conn: sqlite3.Connection, run_id: int | None = None, *, run_uid: str | None = None
+) -> dict[str, Any] | None:
+    if run_id is not None:
+        row = conn.execute("SELECT * FROM analysis_runs WHERE id = ?", (int(run_id),)).fetchone()
+    elif run_uid:
+        row = conn.execute(
+            "SELECT * FROM analysis_runs WHERE run_uid = ?", (run_uid,)
+        ).fetchone()
+    else:
+        return None
+    if row is None:
+        return None
+    item = dict(row)
+    if item.get("params_json"):
+        item["params"] = _load_json(item["params_json"])
+    else:
+        item["params"] = {}
+    return item
+
+
+def update_analysis_run(
+    conn: sqlite3.Connection,
+    run_id: int,
+    *,
+    status: str | None = None,
+    heartbeat: bool = False,
+    started: bool = False,
+    finished: bool = False,
+    error_category: str | None | object = _UNSET,
+    error_summary: str | None | object = _UNSET,
+    retry_after_at: str | None | object = _UNSET,
+    lease_owner: str | None | object = _UNSET,
+    lease_until: str | None | object = _UNSET,
+    attempts_delta: int = 0,
+    now: str | None = None,
+    commit: bool = True,
+) -> None:
+    """Partial update for analysis_runs; new timestamps use RFC3339 UTC ms Z."""
+    stamp = now or _now_utc()
+    sets: list[str] = ["updated_at = ?"]
+    args: list[Any] = [stamp]
+    if status is not None:
+        sets.append("status = ?")
+        args.append(status)
+    if heartbeat:
+        sets.append("heartbeat_at = ?")
+        args.append(stamp)
+    if started:
+        sets.append("started_at = COALESCE(started_at, ?)")
+        args.append(stamp)
+    if finished:
+        sets.append("finished_at = ?")
+        args.append(stamp)
+    if error_category is not _UNSET:
+        sets.append("error_category = ?")
+        args.append(error_category or None)
+    if error_summary is not _UNSET:
+        sets.append("error_summary = ?")
+        args.append(str(error_summary or "")[:400] if error_summary is not None else None)
+    if retry_after_at is not _UNSET:
+        sets.append("retry_after_at = ?")
+        args.append(retry_after_at or None)
+    if lease_owner is not _UNSET:
+        sets.append("lease_owner = ?")
+        args.append(lease_owner or None)
+    if lease_until is not _UNSET:
+        sets.append("lease_until = ?")
+        args.append(lease_until or None)
+    if attempts_delta:
+        sets.append("attempts = attempts + ?")
+        args.append(int(attempts_delta))
+    args.append(int(run_id))
+    conn.execute(f"UPDATE analysis_runs SET {', '.join(sets)} WHERE id = ?", args)
+    if commit:
+        conn.commit()
+
+
+def list_analysis_runs(
+    conn: sqlite3.Connection, limit: int = 20, *, status: str | None = None
+) -> list[dict[str, Any]]:
+    if status:
+        rows = conn.execute(
+            "SELECT * FROM analysis_runs WHERE status = ? ORDER BY id DESC LIMIT ?",
+            (status, limit),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM analysis_runs ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        item["params"] = _load_json(item["params_json"]) if item.get("params_json") else {}
+        out.append(item)
+    return out
 
 
 # _TIME_EXPR / _DAY_EXPR 定义在文件上方（_POST_MIGRATION_SQL 之前），因为索引 DDL
@@ -1054,6 +2409,21 @@ def _source_clause(sources: Sequence[str] | None) -> tuple[list[str], list[Any]]
 # （2 万行、窗口命中大半、取 20 行实测 0.110s；无日期过滤 0.000s）。
 # 代价：两列都空的行不再拿 analyzed_at 顶到最新，按「发布时间排序」的语义它们本就该排
 # 最后（DESC 时 NULL 居末）；生产库当前 0 行两列皆空，先不为它单独建兜底索引。
+def _band_filter_clause(band: str, value_active: bool) -> tuple[str, list[Any]]:
+    """按服务端档位过滤；legacy 模式把新客户端的 value_band 映射到旧 relevance 分档。"""
+    key = (band or "").strip().lower()
+    if value_active:
+        return "a.value_band = ?", [key]
+    if key == "high":
+        return "a.relevance_score IS NOT NULL AND a.relevance_score >= ?", [0.795]
+    if key == "medium":
+        return (
+            "a.relevance_score IS NOT NULL AND a.relevance_score >= ? AND a.relevance_score < ?",
+            [0.6, 0.795],
+        )
+    return "a.relevance_score IS NOT NULL AND a.relevance_score < ?", [0.6]
+
+
 _LIST_ORDERS = {
     "published_desc": f"{_TIME_EXPR} DESC, a.article_id DESC",
     "published_asc": f"({_TIME_EXPR} IS NULL), {_TIME_EXPR} ASC, a.article_id ASC",
@@ -1063,6 +2433,9 @@ _LIST_ORDERS = {
     # 因此排序键单独命名，避免前端把「个性化推荐分」当成语义分。
     "relevance_score_desc": "(a.relevance_score IS NULL), a.relevance_score DESC, a.article_id DESC",
     "relevance_score_asc": "(a.relevance_score IS NULL), a.relevance_score ASC, a.article_id ASC",
+    # 文章价值分 v2（无用户行为）：新客户端使用 value_score_*，旧键在 v2 激活时映射到同一列。
+    "value_score_desc": "(a.value_score IS NULL), a.value_score DESC, a.article_id DESC",
+    "value_score_asc": "(a.value_score IS NULL), a.value_score ASC, a.article_id ASC",
 }
 # relevance_* 由 API 层用 recommend.annotate_rows 在 Python 侧算完再排序；
 # 这里只做校验白名单，不放进 _LIST_ORDERS，避免把没有 SQL 表达式可用的键传进 list_analyzed。
@@ -1075,7 +2448,10 @@ _LIST_COLUMNS = (
     " a.content_length, a.category, a.category_confidence, a.category_engine,"
     " a.industry, a.industry_confidence, a.industry_engine,"
     " a.relevance_score, a.relevance_engine, a.relevance_reason,"
-    " a.tag_engine, a.extract_engine, a.analyzed_at"
+    " a.value_score, a.value_band, a.category_fit, a.value_engine, a.value_reason, a.value_score_version,"
+    " a.tag_engine, a.extract_engine, a.analyzed_at,"
+    " a.content_hash, a.hash_version, a.analysis_version, a.source_updated_at,"
+    " a.ingested_at, a.analysis_state"
 )
 
 # 检索的类内排序：默认按相关度，另外允许按时间翻。"相关度排序" 是产品默认，
@@ -1096,6 +2472,8 @@ def list_analyzed(
     published_from: str | None = None,
     published_to: str | None = None,
     min_relevance: float | None = None,
+    value_band: str | None = None,
+    value_active: bool = False,
     sort: str = "published_desc",
 ) -> tuple[list[dict[str, Any]], int, int]:
     """分页列表；返回 (rows, total, undated_excluded)。
@@ -1109,8 +2487,13 @@ def list_analyzed(
         clauses.append("a.article_id IN (SELECT article_id FROM article_tags WHERE tag = ?)")
         args.append(tag)
     if min_relevance is not None:
-        clauses.append("a.relevance_score IS NOT NULL AND a.relevance_score >= ?")
+        score_col = "a.value_score" if value_active else "a.relevance_score"
+        clauses.append(f"{score_col} IS NOT NULL AND {score_col} >= ?")
         args.append(float(min_relevance))
+    if value_band:
+        clause, band_args = _band_filter_clause(value_band, value_active)
+        clauses.append(clause)
+        args.extend(band_args)
     def _values(value: str | Sequence[str] | None) -> list[str] | None:
         if value is None:
             return None
@@ -1157,9 +2540,19 @@ def list_analyzed(
             "SELECT COUNT(*) FROM analyzed_articles a WHERE " + " AND ".join(undated_clauses),
             args,
         ).fetchone()[0]
-    order = _LIST_ORDERS.get(sort)
+    order_sort = sort
+    if value_active and sort in ("relevance_score_desc", "relevance_score_asc"):
+        order_sort = "value_score_desc" if sort.endswith("desc") else "value_score_asc"
+    elif not value_active and sort in ("value_score_desc", "value_score_asc"):
+        order_sort = "relevance_score_desc" if sort.endswith("desc") else "relevance_score_asc"
+    order = _LIST_ORDERS.get(order_sort)
     if order is None:
         raise ValueError(f"未知排序: {sort}")
+    # COUNT 已经算出 total；offset 越界时旧路径仍会执行一次排序/分页 SELECT（深
+    # offset 空跑），结果必然为空。这里直接短路，rows=[]，total/undated 与首页
+    # 一致；tags 由空 rows 自然产出，响应形状不变。
+    if offset >= int(total):
+        return [], int(total), int(undated)
     rows = conn.execute(
         f"""SELECT {_LIST_COLUMNS} FROM analyzed_articles a {where}
             ORDER BY {order}
@@ -1183,6 +2576,7 @@ def list_analyzed(
             )
     for item in out:
         item["tags"] = tags_by_id.get(item["article_id"], [])
+    attach_freshness(conn, out)
     return out, int(total), int(undated)
 
 
@@ -1212,7 +2606,11 @@ def _highlight_text(value: Any) -> str:
 
 
 def attach_highlights(
-    conn: sqlite3.Connection, rows: list[dict[str, Any]], *, min_score: float = 0.8
+    conn: sqlite3.Connection,
+    rows: list[dict[str, Any]],
+    *,
+    min_score: float = 0.8,
+    value_active: bool = False,
 ) -> None:
     """给列表行挂「高相关要素摘要」，只对 relevance_score ≥ min_score 的文章生效。
 
@@ -1222,11 +2620,18 @@ def attach_highlights(
     """
     for item in rows:
         item["highlights"] = []
-    eligible = [
-        str(item.get("article_id") or "")
-        for item in rows
-        if float(item.get("relevance_score") or 0.0) >= min_score
-    ]
+    if value_active:
+        eligible = [
+            str(item.get("article_id") or "")
+            for item in rows
+            if item.get("value_band") == "high"
+        ]
+    else:
+        eligible = [
+            str(item.get("article_id") or "")
+            for item in rows
+            if float(item.get("relevance_score") or 0.0) >= min_score
+        ]
     if not eligible:
         return
     wanted = set(eligible)
@@ -1293,7 +2698,85 @@ def get_article(conn: sqlite3.Connection, article_id: str) -> dict[str, Any] | N
             "verified": bool(r["verified"]),
         }
     item["extractions"] = ext
+    attach_freshness(conn, [item])
     return item
+
+
+def attach_freshness(
+    conn: sqlite3.Connection, rows: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Attach additive public freshness metadata to article list/detail rows.
+
+    Reads only public timestamps/states; never includes internal errors, logs,
+    URLs with query strings, or secrets. Older hand-built test schemas without
+    WP3 tables/columns still get a safe legacy-shaped object.
+    """
+    if not rows:
+        return rows
+    now_dt = dt.datetime.now(dt.timezone.utc)
+    as_of = analysis_contract.format_utc(now_dt)
+    ids = [str(row.get("article_id") or "") for row in rows]
+    ids = [aid for aid in ids if aid]
+    stage_rows: dict[str, list[dict[str, str]]] = {}
+    try:
+        if ids:
+            for start in range(0, len(ids), 400):
+                chunk = ids[start : start + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                for r in conn.execute(
+                    "SELECT article_id, stage, content_hash, hash_version, analysis_version, finished_at"
+                    " FROM analysis_stage_runs WHERE article_id IN (" + placeholders + ")"
+                    " AND status IN ('succeeded','skipped') AND finished_at IS NOT NULL"
+                    " AND NOT (status='skipped' AND COALESCE(error_category,'')='superseded')",
+                    chunk,
+                ):
+                    stage_rows.setdefault(str(r["article_id"]), []).append(
+                        {
+                            "stage": str(r["stage"]),
+                            "content_hash": str(r["content_hash"] or ""),
+                            "hash_version": str(r["hash_version"] or ""),
+                            "analysis_version": str(r["analysis_version"] or ""),
+                            "finished_at": str(r["finished_at"]),
+                        }
+                    )
+    except sqlite3.Error:
+        stage_rows = {}
+    for item in rows:
+        aid = str(item.get("article_id") or "")
+        state = str(item.get("analysis_state") or "legacy")
+        content_hash = str(item.get("content_hash") or "")
+        hash_version = str(item.get("hash_version") or "")
+        analysis_version = str(item.get("analysis_version") or "")
+        completed: dict[str, str] = {}
+        if content_hash:
+            for sr in stage_rows.get(aid, []):
+                if sr["content_hash"] != content_hash or sr["hash_version"] != hash_version:
+                    continue
+                if analysis_version and sr["analysis_version"] != analysis_version:
+                    continue
+                prev = completed.get(sr["stage"])
+                if prev is None or sr["finished_at"] > prev:
+                    completed[sr["stage"]] = sr["finished_at"]
+        analyzed_at = item.get("analyzed_at")
+        analyzed_dt = analysis_contract.parse_utc(analyzed_at)
+        ingested_dt = analysis_contract.parse_utc(item.get("ingested_at"))
+        base_dt = analyzed_dt or ingested_dt
+        age_seconds = int((now_dt - base_dt).total_seconds()) if base_dt else None
+        item["freshness"] = {
+            "published_at": item.get("published_at_utc") or item.get("published_at"),
+            # insight 事件不带 crawler first_seen_at / outbox commit 时间；
+            # 不用 source_updated_at 冒充，缺失以 null 表示并在文档中说明。
+            "first_seen_at": None,
+            "crawler_committed_at": None,
+            "source_updated_at": item.get("source_updated_at"),
+            "ingested_at": item.get("ingested_at"),
+            "analyzed_at": analyzed_at,
+            "stage_completed_at": dict(sorted(completed.items())),
+            "age_seconds": age_seconds,
+            "state": state,
+            "as_of": as_of,
+        }
+    return rows
 
 
 def save_checklist(
@@ -1305,6 +2788,7 @@ def save_checklist(
     commit: bool = True,
 ) -> None:
     """Insert or replace one article's checklist (idempotent re-runs)."""
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     if not commit and not conn.in_transaction:
         conn.execute("BEGIN")
     conn.execute("SAVEPOINT save_checklist")
@@ -1331,6 +2815,7 @@ def save_checklist(
 
 def delete_checklist(conn: sqlite3.Connection, article_id: str, *, commit: bool = True) -> None:
     """Drop a stale checklist when a re-analysis no longer triggers the schema."""
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     if not commit and not conn.in_transaction:
         conn.execute("BEGIN")
     conn.execute("SAVEPOINT delete_checklist")
@@ -1355,7 +2840,10 @@ def get_checklist(conn: sqlite3.Connection, article_id: str) -> dict[str, Any] |
         return None
     items = _load_json(row["items_json"])
     if not isinstance(items, list):
-        LOG.warning("清单 JSON 损坏，按空清单处理 article_id=%s", article_id)
+        LOG.warning(
+            "清单 JSON 损坏，按空清单处理 article_ref=%s",
+            telemetry.pseudonym(article_id),
+        )
         items = []
     # 旧版清单没有 verified 字段：按未核验处理，避免下游把历史数据当已核验事实。
     items = [{**item, "verified": bool(item.get("verified", False))} if isinstance(item, dict) else item for item in items]
@@ -1492,6 +2980,7 @@ def create_notification(
 
     返回 True 表示这次真的插入了新通知。调用方在批量事务里传 commit=False。
     """
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     cur = conn.execute(
         "INSERT INTO notifications (article_id, kind, title, message, created_at)"
         " VALUES (?, ?, ?, ?, ?)"
@@ -1632,8 +3121,253 @@ def _retention_cutoff(retention_days: int) -> str:
     )
 
 
+def _retention_cutoff_iso(retention_days: int, *, millis: bool = True) -> str:
+    current = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=max(1, int(retention_days)))
+    if millis:
+        return current.strftime("%Y-%m-%dT%H:%M:%S.") + f"{current.microsecond // 1000:03d}Z"
+    return current.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def prune_user_search_history(
+    conn: sqlite3.Connection,
+    *,
+    retention_days: int = 180,
+    dry_run: bool = False,
+) -> int:
+    """Delete/count search-history rows older than the global retention window.
+
+    Independent of per-user write-time cleanup so silent users' raw queries do
+    not remain indefinitely. Caller owns the transaction/commit.
+    """
+    cutoff = _retention_cutoff_iso(retention_days, millis=False)
+    if dry_run:
+        return int(
+            conn.execute(
+                "SELECT COUNT(*) FROM user_search_history WHERE created_at < ?", (cutoff,)
+            ).fetchone()[0]
+        )
+    cur = conn.execute("DELETE FROM user_search_history WHERE created_at < ?", (cutoff,))
+    return int(cur.rowcount or 0)
+
+
+_ACTIVE_STAGE_RUN_STATUSES = ("queued", "running", "retryable")
+_STAGE_RUN_PROTECTED_SQL = (
+    "(r.status IN ('queued','running','retryable') OR EXISTS ("
+    "SELECT 1 FROM analyzed_articles a WHERE a.article_id = r.article_id"
+    " AND a.content_hash = r.content_hash AND a.hash_version = r.hash_version"
+    " AND a.analyzed_at >= ?))"
+)
+
+
+def _prune_wp3_wp4_data(
+    conn: sqlite3.Connection,
+    *,
+    cutoff: str,
+    dry_run: bool,
+    worker_heartbeat_cutoff: str | None = None,
+    ingest_seq_cutoff: str | None = None,
+    ingest_events_cutoff_iso: str | None = None,
+) -> dict[str, int]:
+    """Retain-bounded deletion for WP3/WP4 snapshots, ledgers and audit rows.
+
+    Ordering matters: stage runs are deleted before results/runs so the
+    NOT EXISTS guards see only rows that survive this maintenance pass.
+    Active stages (queued/running/retryable) and the current projection
+    (analyzed_articles row still inside retention) are never deleted, and
+    their inputs/results/events remain available for reuse and recovery.
+    """
+    counts: dict[str, int] = {}
+
+    def _run(key: str, table: str, where: str, params: tuple[Any, ...]) -> None:
+        if dry_run:
+            counts[key] = int(
+                conn.execute(f"SELECT COUNT(*) FROM {table} t WHERE {where}", params).fetchone()[0]
+            )
+            return
+        cur = conn.execute(
+            f"DELETE FROM {table} WHERE rowid IN (SELECT t.rowid FROM {table} t WHERE {where})",
+            params,
+        )
+        counts[key] = int(cur.rowcount)
+
+    input_where = (
+        "COALESCE(t.updated_at, t.created_at) < ?"
+        " AND NOT EXISTS (SELECT 1 FROM analyzed_articles a WHERE a.article_id = t.article_id"
+        "   AND a.content_hash = t.content_hash AND a.hash_version = t.hash_version"
+        "   AND a.analyzed_at >= ?)"
+        " AND NOT EXISTS (SELECT 1 FROM analysis_stage_runs r"
+        "   WHERE r.namespace = t.namespace AND r.article_id = t.article_id"
+        "   AND r.content_hash = t.content_hash AND r.hash_version = t.hash_version"
+        "   AND (r.status IN ('queued','running','retryable') OR EXISTS ("
+        "     SELECT 1 FROM analyzed_articles a WHERE a.article_id = r.article_id"
+        "     AND a.content_hash = r.content_hash AND a.hash_version = r.hash_version"
+        "     AND a.analyzed_at >= ?)))"
+    )
+    _run(
+        "analysis_article_inputs",
+        "analysis_article_inputs",
+        input_where,
+        (cutoff, cutoff, cutoff),
+    )
+
+    stage_run_where = (
+        "t.status NOT IN ('queued','running','retryable')"
+        " AND COALESCE(t.updated_at, t.finished_at, t.created_at) < ?"
+        " AND NOT EXISTS (SELECT 1 FROM analyzed_articles a WHERE a.article_id = t.article_id"
+        "   AND a.content_hash = t.content_hash AND a.hash_version = t.hash_version"
+        "   AND a.analyzed_at >= ?)"
+    )
+    _run(
+        "analysis_stage_runs",
+        "analysis_stage_runs",
+        stage_run_where,
+        (cutoff, cutoff),
+    )
+
+    stage_result_where = (
+        "t.created_at < ?"
+        " AND NOT EXISTS (SELECT 1 FROM analysis_stage_runs r WHERE r.stage_key = t.stage_key"
+        "   AND (r.status IN ('queued','running','retryable') OR EXISTS ("
+        "     SELECT 1 FROM analyzed_articles a WHERE a.article_id = r.article_id"
+        "     AND a.content_hash = r.content_hash AND a.hash_version = r.hash_version"
+        "     AND a.analyzed_at >= ?)))"
+    )
+    _run(
+        "analysis_stage_results",
+        "analysis_stage_results",
+        stage_result_where,
+        (cutoff, cutoff),
+    )
+
+    ingest_event_where = (
+        "t.received_at < ?"
+        " AND NOT EXISTS (SELECT 1 FROM analyzed_articles a WHERE a.article_id = t.article_id"
+        "   AND a.content_hash = t.content_hash AND a.hash_version = t.hash_version"
+        "   AND a.analyzed_at >= ?)"
+        " AND NOT EXISTS (SELECT 1 FROM analysis_stage_runs r"
+        "   WHERE r.namespace = t.namespace AND r.article_id = t.article_id"
+        "   AND r.content_hash = t.content_hash AND r.hash_version = t.hash_version"
+        "   AND (r.status IN ('queued','running','retryable') OR EXISTS ("
+        "     SELECT 1 FROM analyzed_articles a WHERE a.article_id = r.article_id"
+        "     AND a.content_hash = r.content_hash AND a.hash_version = r.hash_version"
+        "     AND a.analyzed_at >= ?)))"
+    )
+    _run(
+        "ingest_events",
+        "ingest_events",
+        ingest_event_where,
+        (cutoff, cutoff, cutoff),
+    )
+
+    analysis_run_where = (
+        "t.status NOT IN ('queued','running')"
+        " AND COALESCE(t.finished_at, t.updated_at, t.created_at) < ?"
+        " AND NOT EXISTS (SELECT 1 FROM analysis_jobs j WHERE j.analysis_run_id = t.id"
+        "   AND j.status IN ('queued','running'))"
+        " AND NOT EXISTS (SELECT 1 FROM analysis_stage_runs r WHERE r.analysis_run_id = t.id"
+        "   AND (r.status IN ('queued','running','retryable') OR EXISTS ("
+        "     SELECT 1 FROM analyzed_articles a WHERE a.article_id = r.article_id"
+        "     AND a.content_hash = r.content_hash AND a.hash_version = r.hash_version"
+        "     AND a.analyzed_at >= ?)))"
+    )
+    _run(
+        "analysis_runs",
+        "analysis_runs",
+        analysis_run_where,
+        (cutoff, cutoff),
+    )
+
+    _run(
+        "operation_logs",
+        "operation_logs",
+        "t.created_at < ?",
+        (cutoff,),
+    )
+
+    now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _run(
+        "sessions",
+        "sessions",
+        "t.expires_at <= ? OR t.revoked_at IS NOT NULL",
+        (now_iso,),
+    )
+    # WP10 retention: bounded worker heartbeat history, preserving fresh active
+    # workers and rows updated inside the heartbeat retention window.
+    if worker_heartbeat_cutoff is not None:
+        _run(
+            "stage_worker_heartbeats",
+            "stage_worker_heartbeats",
+            "COALESCE(t.stopped_at, t.heartbeat_at) < ?",
+            (worker_heartbeat_cutoff,),
+        )
+    # WP10 retention: outbox sequence watermark. Keep it while the article's
+    # generation still has retained ingest events or an active/current stage,
+    # because deleting the watermark while replay is still possible could let a
+    # late older event be accepted as new. Cutoff is conservative and never
+    # shorter than RETENTION_DAYS (default max(90, 180)).
+    if ingest_seq_cutoff is not None:
+        event_cutoff = ingest_events_cutoff_iso or cutoff
+        seq_where = (
+            "t.updated_at < ?"
+            " AND NOT EXISTS (SELECT 1 FROM ingest_events e"
+            "   WHERE e.namespace = t.namespace AND e.article_id = t.article_id"
+            "   AND e.received_at >= ?)"
+            " AND NOT EXISTS (SELECT 1 FROM analysis_stage_runs r"
+            "   WHERE r.namespace = t.namespace AND r.article_id = t.article_id"
+            "   AND r.status IN ('queued','running','retryable'))"
+            " AND NOT EXISTS (SELECT 1 FROM analyzed_articles a"
+            "   WHERE a.article_id = t.article_id AND a.analyzed_at >= ?)"
+        )
+        _run(
+            "ingest_article_seq_state",
+            "ingest_article_seq_state",
+            seq_where,
+            (ingest_seq_cutoff, event_cutoff, cutoff),
+        )
+    return counts
+
+
+def prune_analysis_shadow(
+    conn: sqlite3.Connection,
+    *,
+    shadow_retention_days: int,
+    dry_run: bool = False,
+    commit: bool = False,
+) -> int:
+    """Delete/count analysis_shadow_results older than the independent retention.
+
+    Kept separate from article retention so operators can bound redacted shadow
+    rows even when RETENTION_DAYS<=0 keeps articles forever. SQLite errors return 0.
+    """
+    cutoff = _retention_cutoff(max(1, int(shadow_retention_days)))
+    try:
+        if dry_run:
+            return int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM analysis_shadow_results WHERE created_at < ?",
+                    (cutoff,),
+                ).fetchone()[0]
+            )
+        cur = conn.execute(
+            "DELETE FROM analysis_shadow_results WHERE created_at < ?", (cutoff,)
+        )
+        removed = int(cur.rowcount)
+        if commit:
+            conn.commit()
+        return removed
+    except sqlite3.Error:
+        return 0
+
+
 def prune_old_data(
-    conn: sqlite3.Connection, *, retention_days: int, dry_run: bool = False
+    conn: sqlite3.Connection,
+    *,
+    retention_days: int,
+    dry_run: bool = False,
+    shadow_retention_days: int | None = None,
+    worker_heartbeat_retention_days: int = 7,
+    seq_state_retention_days: int = 180,
+    search_history_retention_days: int = 180,
 ) -> dict[str, Any]:
     """Delete analysis results older than retention_days.
 
@@ -1641,7 +3375,12 @@ def prune_old_data(
     the article row. All deletes share one transaction; a failure leaves nothing
     half-deleted. VACUUM is a separate step because it cannot run in a transaction.
     """
+    if not dry_run:
+        namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     cutoff = _retention_cutoff(retention_days)
+    shadow_retention = (
+        retention_days if shadow_retention_days is None else max(1, int(shadow_retention_days))
+    )
     article_subquery = "SELECT article_id FROM analyzed_articles WHERE analyzed_at < ?"
     tables = (
         "article_tags",
@@ -1650,9 +3389,56 @@ def prune_old_data(
         "favorites",
         "browse_history",
         "notifications",
+        "article_embeddings",
+        "article_value_scores",
+        "embedding_backfill_state",
     )
     counts: dict[str, int] = {}
+    stage_cache_keys: list[str] = []
+    cache_table_ok = True
     try:
+        # WP7: article associations/cache entries/near-duplicate hints cascade.
+        try:
+            if dry_run:
+                counts["stage_cache_articles"] = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM stage_cache_articles WHERE article_id IN ("
+                        + article_subquery + ")",
+                        (cutoff,),
+                    ).fetchone()[0]
+                )
+                counts["stage_cache"] = int(
+                    conn.execute(
+                        "SELECT COUNT(DISTINCT sca.cache_key) FROM stage_cache_articles sca"
+                        " WHERE sca.article_id IN (" + article_subquery + ")"
+                        " AND NOT EXISTS (SELECT 1 FROM stage_cache_articles other"
+                        "   WHERE other.cache_key = sca.cache_key"
+                        "   AND other.article_id NOT IN (" + article_subquery + "))",
+                        (cutoff, cutoff),
+                    ).fetchone()[0]
+                )
+                counts["near_duplicate_hints"] = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM near_duplicate_hints WHERE article_id IN ("
+                        + article_subquery + ") OR candidate_article_id IN (" + article_subquery + ")",
+                        (cutoff, cutoff),
+                    ).fetchone()[0]
+                )
+            else:
+                stage_cache_keys = [
+                    str(row[0])
+                    for row in conn.execute(
+                        "SELECT DISTINCT cache_key FROM stage_cache_articles WHERE article_id IN ("
+                        + article_subquery + ")",
+                        (cutoff,),
+                    ).fetchall()
+                ]
+        except sqlite3.Error:
+            cache_table_ok = False
+            if dry_run:
+                counts["stage_cache_articles"] = 0
+                counts["stage_cache"] = 0
+                counts["near_duplicate_hints"] = 0
         # notification_reads 没有 article_id，必须在 notifications 被删前按通知 id 清掉。
         if dry_run:
             counts["notification_reads"] = int(
@@ -1683,6 +3469,45 @@ def prune_old_data(
                     f"DELETE FROM {table} WHERE article_id IN ({article_subquery})", (cutoff,)
                 )
                 counts[table] = int(cur.rowcount)
+        if not dry_run and cache_table_ok:
+            try:
+                delete_keys = []
+                for key in stage_cache_keys:
+                    remaining = conn.execute(
+                        "SELECT 1 FROM stage_cache_articles WHERE cache_key = ?"
+                        " AND article_id NOT IN (" + article_subquery + ") LIMIT 1",
+                        (key, cutoff),
+                    ).fetchone()
+                    if remaining is None:
+                        delete_keys.append(key)
+                if delete_keys:
+                    placeholders = ",".join("?" for _ in delete_keys)
+                    counts["stage_cache"] = int(
+                        conn.execute(
+                            "DELETE FROM stage_cache WHERE cache_key IN (" + placeholders + ")",
+                            delete_keys,
+                        ).rowcount
+                    )
+                else:
+                    counts["stage_cache"] = 0
+                counts["stage_cache_articles"] = int(
+                    conn.execute(
+                        "DELETE FROM stage_cache_articles WHERE article_id IN ("
+                        + article_subquery + ")",
+                        (cutoff,),
+                    ).rowcount
+                )
+                counts["near_duplicate_hints"] = int(
+                    conn.execute(
+                        "DELETE FROM near_duplicate_hints WHERE article_id IN ("
+                        + article_subquery + ") OR candidate_article_id IN (" + article_subquery + ")",
+                        (cutoff, cutoff),
+                    ).rowcount
+                )
+            except sqlite3.Error:
+                counts.setdefault("stage_cache", 0)
+                counts.setdefault("stage_cache_articles", 0)
+                counts.setdefault("near_duplicate_hints", 0)
         if dry_run:
             counts["analyzed_articles"] = int(
                 conn.execute(
@@ -1695,10 +3520,26 @@ def prune_old_data(
             counts["analysis_jobs"] = int(
                 conn.execute(
                     "SELECT COUNT(*) FROM analysis_jobs"
-                    " WHERE status IN ('succeeded','failed')"
-                    " AND COALESCE(finished_at, created_at) < ?",
+                    " WHERE status IN ('succeeded','failed','cancelled')"
+                    " AND substr(replace(COALESCE(finished_at, created_at), 'T', ' '), 1, 19) < ?",
                     (cutoff,),
                 ).fetchone()[0]
+            )
+            counts["llm_attempts"] = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM llm_attempts WHERE created_at < ?", (cutoff,)
+                ).fetchone()[0]
+            )
+            counts["llm_stage_events"] = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM llm_stage_events WHERE created_at < ?", (cutoff,)
+                ).fetchone()[0]
+            )
+            counts["analysis_shadow_results"] = prune_analysis_shadow(
+                conn,
+                shadow_retention_days=shadow_retention,
+                dry_run=True,
+                commit=False,
             )
         else:
             counts["analyzed_articles"] = int(
@@ -1710,11 +3551,53 @@ def prune_old_data(
             counts["analysis_jobs"] = int(
                 conn.execute(
                     "DELETE FROM analysis_jobs"
-                    " WHERE status IN ('succeeded','failed')"
-                    " AND COALESCE(finished_at, created_at) < ?",
+                    " WHERE status IN ('succeeded','failed','cancelled')"
+                    " AND substr(replace(COALESCE(finished_at, created_at), 'T', ' '), 1, 19) < ?",
                     (cutoff,),
                 ).rowcount
             )
+            # Job dependency links have no FK; drop links of pruned jobs.
+            conn.execute(
+                "DELETE FROM analysis_job_runs WHERE job_id NOT IN"
+                " (SELECT id FROM analysis_jobs)"
+            )
+            counts["llm_attempts"] = int(
+                conn.execute(
+                    "DELETE FROM llm_attempts WHERE created_at < ?", (cutoff,)
+                ).rowcount
+            )
+            counts["llm_stage_events"] = int(
+                conn.execute(
+                    "DELETE FROM llm_stage_events WHERE created_at < ?", (cutoff,)
+                ).rowcount
+            )
+            counts["analysis_shadow_results"] = prune_analysis_shadow(
+                conn,
+                shadow_retention_days=shadow_retention,
+                dry_run=False,
+                commit=False,
+            )
+        counts["user_search_history"] = prune_user_search_history(
+            conn,
+            retention_days=max(1, int(search_history_retention_days)),
+            dry_run=dry_run,
+        )
+        seq_cutoff_days = max(int(retention_days), max(1, int(seq_state_retention_days)))
+        counts.update(
+            _prune_wp3_wp4_data(
+                conn,
+                cutoff=cutoff,
+                dry_run=dry_run,
+                worker_heartbeat_cutoff=_retention_cutoff_iso(
+                    max(1, int(worker_heartbeat_retention_days)), millis=True
+                ),
+                ingest_seq_cutoff=_retention_cutoff_iso(seq_cutoff_days, millis=True),
+                # Use the same cutoff predicate as ingest_events so dry-run and
+                # real prune protect exactly the rows that remain after deletion.
+                ingest_events_cutoff_iso=cutoff,
+            )
+        )
+        if not dry_run:
             conn.commit()
     except Exception:
         conn.rollback()
@@ -1746,6 +3629,8 @@ def _undated_excluded(
     published_from: str | None,
     published_to: str | None,
     min_relevance: float | None = None,
+    value_band: str | None = None,
+    value_active: bool = False,
 ) -> int:
     """带日期过滤时被排除的「无日期」命中数；不筛日期时返回 0。
 
@@ -1754,7 +3639,9 @@ def _undated_excluded(
     """
     if not (published_from or published_to):
         return 0
-    clauses, args = _signal_clauses(conn, terms, tag_ids, min_relevance)
+    clauses, args = _signal_clauses(
+        conn, terms, tag_ids, min_relevance, value_band=value_band, value_active=value_active
+    )
     if categories is not None:
         if not categories:
             return 0
@@ -1783,6 +3670,9 @@ def _signal_clauses(
     terms: Sequence[str],
     tag_ids: Sequence[str],
     min_relevance: float | None = None,
+    *,
+    value_band: str | None = None,
+    value_active: bool = False,
 ) -> tuple[list[str], list[Any]]:
     """检索命中的信号条件：命中任一标签，或标题/正文包含任一词。
 
@@ -1821,8 +3711,13 @@ def _signal_clauses(
     if signal:
         clauses.append("(" + " OR ".join(signal) + ")")
     if min_relevance is not None:
-        clauses.append("a.relevance_score IS NOT NULL AND a.relevance_score >= ?")
+        score_col = "a.value_score" if value_active else "a.relevance_score"
+        clauses.append(f"{score_col} IS NOT NULL AND {score_col} >= ?")
         args.append(float(min_relevance))
+    if value_band:
+        clause, band_args = _band_filter_clause(value_band, value_active)
+        clauses.append(clause)
+        args.extend(band_args)
     return clauses, args
 
 
@@ -1837,6 +3732,8 @@ def search_candidates(
     published_from: str | None = None,
     published_to: str | None = None,
     min_relevance: float | None = None,
+    value_band: str | None = None,
+    value_active: bool = False,
     sort: str = "relevance",
     limit: int = _CANDIDATE_LIMIT,
     include_body: bool = False,
@@ -1880,7 +3777,9 @@ def search_candidates(
     clauses: list[str] = []
     args: list[Any] = []
 
-    signal, signal_args = _signal_clauses(conn, terms, tag_ids, min_relevance)
+    signal, signal_args = _signal_clauses(
+        conn, terms, tag_ids, min_relevance, value_band=value_band, value_active=value_active
+    )
     clauses.extend(signal)
     args.extend(signal_args)
 
@@ -1946,6 +3845,7 @@ def search_candidates(
         " a.category, a.category_confidence, a.category_engine,"
         " a.industry, a.industry_confidence, a.industry_engine,"
         " a.relevance_score, a.relevance_engine, a.relevance_reason,"
+        " a.value_score, a.value_band, a.category_fit, a.value_engine, a.value_reason, a.value_score_version,"
         " a.tag_engine, a.analyzed_at,"
         " COALESCE(a.title_norm, py_norm(a.title)) AS title_norm,"
         " COALESCE(a.body_norm, py_norm(a.body)) AS body_norm"
@@ -2004,6 +3904,7 @@ def set_body(conn: sqlite3.Connection, *, article_id: str, body: str, commit: bo
     count to the user -- counting a no-op as filled would make progress look better
     than it is.
     """
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     cur = conn.execute(
         "UPDATE analyzed_articles SET body = ?, body_norm = ?"
         " WHERE article_id = ? AND (body IS NULL OR body = '')",
@@ -2025,6 +3926,7 @@ def set_industry(
     commit: bool = True,
 ) -> bool:
     """Write only the industry columns, never overwriting an existing industry."""
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     cur = conn.execute(
         "UPDATE analyzed_articles SET industry = ?, industry_confidence = ?, industry_engine = ?"
         " WHERE article_id = ? AND (industry IS NULL OR industry = '')",
@@ -2046,6 +3948,7 @@ def set_relevance(
     commit: bool = True,
 ) -> bool:
     """Write only the semantic relevance columns, never overwriting an existing score."""
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     cur = conn.execute(
         "UPDATE analyzed_articles SET relevance_score = ?, relevance_engine = ?, relevance_reason = ?"
         " WHERE article_id = ? AND relevance_score IS NULL",
@@ -2057,10 +3960,161 @@ def set_relevance(
     return written
 
 
+VALUE_SCORE_VERSION = "value-v2"
+
+
+def save_value_score(
+    conn: sqlite3.Connection,
+    *,
+    article_id: str,
+    result: dict[str, Any],
+    score_version: str | None = None,
+    commit: bool = True,
+) -> bool:
+    """写入/覆盖一条版本化价值分，并把当前 v2 物化到 analyzed_articles.value_*。
+
+    版本表是详情/审计/未来重校准的来源；主表 value_* 仅是当前激活版本的热读缓存，
+    两处更新在同一 SAVEPOINT 内完成。旧 relevance_* 列完全不动（用于 legacy 回滚与推荐）。
+    """
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
+    version = str(score_version or result.get("score_version") or VALUE_SCORE_VERSION)
+    exists = conn.execute(
+        "SELECT 1 FROM analyzed_articles WHERE article_id = ?", (article_id,)
+    ).fetchone()
+    if exists is None:
+        return False
+    if not commit and not conn.in_transaction:
+        conn.execute("BEGIN")
+    conn.execute("SAVEPOINT save_value_score")
+    try:
+        value_score = float(result["value_score"])
+        category_fit = float(result["category_fit"])
+        value_band = str(result["value_band"])
+        category = str(result.get("category") or "")
+        reason = str(result.get("reason") or "")
+        engine = str(result.get("engine") or "rules")
+        model = str(result.get("model") or "")
+        prompt_version = str(result.get("prompt_version") or "")
+        status = str(result.get("status") or "ok")
+        conn.execute(
+            """INSERT INTO article_value_scores
+               (article_id, score_version, category, value_score, value_band, category_fit,
+                dimensions_json, evidence_json, reason, engine, model, prompt_version,
+                status, computed_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(article_id, score_version) DO UPDATE SET
+                 category=excluded.category, value_score=excluded.value_score,
+                 value_band=excluded.value_band, category_fit=excluded.category_fit,
+                 dimensions_json=excluded.dimensions_json, evidence_json=excluded.evidence_json,
+                 reason=excluded.reason, engine=excluded.engine, model=excluded.model,
+                 prompt_version=excluded.prompt_version, status=excluded.status,
+                 computed_at=excluded.computed_at""",
+            (
+                article_id, version, category, value_score, value_band, category_fit,
+                json.dumps(result.get("dimensions") or {}, ensure_ascii=False),
+                json.dumps(result.get("evidence") or {}, ensure_ascii=False),
+                reason, engine, model, prompt_version, status, _now(),
+            ),
+        )
+        if version == VALUE_SCORE_VERSION:
+            conn.execute(
+                "UPDATE analyzed_articles SET value_score = ?, value_band = ?, category_fit = ?,"
+                " value_engine = ?, value_reason = ?, value_score_version = ?"
+                " WHERE article_id = ?",
+                (value_score, value_band, category_fit, engine, reason, version, article_id),
+            )
+        conn.execute("RELEASE save_value_score")
+        if commit:
+            conn.commit()
+        return True
+    except Exception:
+        conn.execute("ROLLBACK TO save_value_score")
+        conn.execute("RELEASE save_value_score")
+        raise
+
+
+def get_value_score(
+    conn: sqlite3.Connection, article_id: str, *, score_version: str = VALUE_SCORE_VERSION
+) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM article_value_scores WHERE article_id = ? AND score_version = ?",
+        (article_id, score_version),
+    ).fetchone()
+    if row is None:
+        return None
+    item = dict(row)
+    item["dimensions"] = _load_json(item.pop("dimensions_json", "{}"))
+    item["evidence"] = _load_json(item.pop("evidence_json", "{}"))
+    return item
+
+
+def value_score_stats(
+    conn: sqlite3.Connection, *, score_version: str = VALUE_SCORE_VERSION
+) -> dict[str, Any]:
+    """按档位/引擎/状态/分类汇总版本表，供回填报告与校准验收。"""
+    overall = conn.execute(
+        "SELECT COUNT(*), AVG(value_score), MIN(value_score), MAX(value_score),"
+        " AVG(category_fit) FROM article_value_scores WHERE score_version = ?",
+        (score_version,),
+    ).fetchone()
+    def _group(col: str) -> dict[str, int]:
+        return {
+            str(r[0] if r[0] is not None else ""): int(r[1])
+            for r in conn.execute(
+                f"SELECT {col}, COUNT(*) FROM article_value_scores"
+                " WHERE score_version = ? GROUP BY " + col + " ORDER BY COUNT(*) DESC",
+                (score_version,),
+            )
+        }
+    return {
+        "version": score_version,
+        "total": int(overall[0] or 0),
+        "avg": round(float(overall[1]), 4) if overall[1] is not None else None,
+        "min": round(float(overall[2]), 4) if overall[2] is not None else None,
+        "max": round(float(overall[3]), 4) if overall[3] is not None else None,
+        "avg_category_fit": round(float(overall[4]), 4) if overall[4] is not None else None,
+        "bands": _group("value_band"),
+        "engines": _group("engine"),
+        "statuses": _group("status"),
+        "categories": _group("category"),
+    }
+
+
+def shape_value_row(row: dict[str, Any], *, value_active: bool) -> dict[str, Any]:
+    """按 VALUE_SCORE_ACTIVE 统一响应口径：v2 激活时把 value_* 暴露并映射旧字段；legacy 时隐藏 v2。"""
+    has_value = row.get("value_score") is not None
+    if value_active and has_value:
+        score = float(row["value_score"])
+        row["value_score"] = score
+        row["value_band"] = row.get("value_band")
+        fit = row.get("category_fit")
+        row["category_fit"] = float(fit) if fit is not None else None
+        row["score_version"] = str(row.get("value_score_version") or VALUE_SCORE_VERSION)
+        row["relevance_score"] = score
+        if row.get("value_engine") is not None:
+            row["relevance_engine"] = row["value_engine"]
+        if row.get("value_reason") is not None:
+            row["relevance_reason"] = row["value_reason"]
+    else:
+        row["value_score"] = None
+        row["value_band"] = None
+        row["category_fit"] = None
+        row["score_version"] = "legacy-v1"
+    for internal_key in ("value_engine", "value_reason", "value_score_version"):
+        row.pop(internal_key, None)
+    return row
+
+
+def shape_value_rows(rows: list[dict[str, Any]], *, value_active: bool) -> list[dict[str, Any]]:
+    for row in rows:
+        shape_value_row(row, value_active=value_active)
+    return rows
+
 def set_body_html(
     conn: sqlite3.Connection, *, article_id: str, body_html: str, commit: bool = True
 ) -> bool:
     """Write only the body_html column, with the same no-overwrite guard as set_body."""
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
     body_html = html_sanitize.sanitize_body_html(body_html) or ""
     if not body_html.strip():
         # Upstream HTML that sanitizes to nothing is not a usable backfill:
@@ -2091,6 +4145,8 @@ def search_grouped(
     published_from: str | None = None,
     published_to: str | None = None,
     min_relevance: float | None = None,
+    value_band: str | None = None,
+    value_active: bool = False,
     per_category: int = 20,
     include_body: bool = False,
     sort: str = "relevance",
@@ -2130,6 +4186,8 @@ def search_grouped(
         published_from=published_from,
         published_to=published_to,
         min_relevance=min_relevance,
+        value_band=value_band,
+        value_active=value_active,
         # 排序影响截断方向：按时间升序查时不能还按「最新优先」取候选，
         # 否则最老的那批恰好是被截掉的那批。
         sort=sort,
@@ -2146,6 +4204,8 @@ def search_grouped(
         published_from=published_from,
         published_to=published_to,
         min_relevance=min_relevance,
+        value_band=value_band,
+        value_active=value_active,
     )
     truncated = len(rows) > _CANDIDATE_LIMIT
     if truncated:
@@ -2262,3 +4322,499 @@ def search_grouped(
         # 且同样不受 _CANDIDATE_LIMIT 截断影响——它是 COUNT(*)，不是对 rows 数一遍。
         "undated_excluded": undated_excluded,
     }
+
+
+# --- semantic embeddings（语义检索向量表）-----------------------------------
+
+
+EMBEDDING_PREPROCESS_VERSION = "article-embed-v1"
+# Legacy rows created before preprocess_version was recorded were embedded
+# under the v1 preprocessing; an empty value must not be reusable under a new version.
+LEGACY_EMBEDDING_PREPROCESS_VERSION = EMBEDDING_PREPROCESS_VERSION
+
+
+def article_embed_text(title: str | None, body: str | None, *, max_chars: int = 500) -> str:
+    """嵌入文本 = 标题 + 换行 + 正文前 max_chars 字（对齐 bge-small-zh 的 512 token 上限）。"""
+    return f"{(title or '').strip()}\n{((body or '')[:max_chars]).strip()}".strip()
+
+
+def embedding_source_signature(
+    *,
+    content_hash: str | None,
+    hash_version: str | None,
+    title: str | None,
+    body: str | None,
+) -> tuple[str, str]:
+    """WP7 embedding reuse signature (content hash/hash_version).
+
+    Rows produced by WP3 carry analysis content_hash/hash_version; legacy rows
+    without one fall back to a deterministic title+body digest versioned
+    separately, so embedding reuse never depends on a single article_id.
+    """
+    ch = str(content_hash or "").strip()
+    hv = str(hash_version or "").strip()
+    if ch:
+        return ch, hv or analysis_contract.HASH_VERSION
+    payload = {"title": str(title or ""), "body": str(body or "")}
+    return analysis_contract.sha256_prefixed(analysis_contract.canonical_json(payload)), "embedding-content-v1"
+
+
+def embedding_text_hash(text: str) -> str:
+    """text_hash = sha256(embed_text)[:16]：标题/正文变了 hash 就变，自动重嵌。"""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def save_embedding(
+    conn: sqlite3.Connection,
+    *,
+    article_id: str,
+    model: str,
+    dim: int,
+    vector: bytes,
+    text_hash: str,
+    created_at: str | None = None,
+    content_hash: str = "",
+    hash_version: str = "",
+    preprocess_version: str = EMBEDDING_PREPROCESS_VERSION,
+    commit: bool = True,
+) -> None:
+    """UPSERT 一条向量：一个 article_id 只留当前最新的一行。
+
+    WP7: also persists content_hash/hash_version/preprocess_version so reuse
+    is keyed by content signature + model + preprocessing version, not just
+    text_hash.  Existing callers keep the old keyword arguments.
+    """
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
+    conn.execute(
+        "INSERT INTO article_embeddings (article_id, model, dim, vector, text_hash,"
+        " content_hash, hash_version, preprocess_version, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT(article_id) DO UPDATE SET model = excluded.model, dim = excluded.dim,"
+        " vector = excluded.vector, text_hash = excluded.text_hash,"
+        " content_hash = excluded.content_hash, hash_version = excluded.hash_version,"
+        " preprocess_version = excluded.preprocess_version, created_at = excluded.created_at",
+        (
+            article_id, model, int(dim), vector, text_hash,
+            str(content_hash or ""), str(hash_version or ""), str(preprocess_version or ""),
+            created_at or _now_iso(),
+        ),
+    )
+    # Successful embedding clears any retryable compensation state (idempotent).
+    try:
+        conn.execute(
+            "DELETE FROM embedding_backfill_state WHERE article_id = ?", (article_id,)
+        )
+    except sqlite3.Error:
+        LOG.debug("清理 embedding 补偿状态失败（忽略旧库）", exc_info=False)
+    if commit:
+        conn.commit()
+
+
+def missing_embedding_ids(
+    conn: sqlite3.Connection,
+    *,
+    model: str,
+    max_chars: int = 500,
+    preprocess_version: str = EMBEDDING_PREPROCESS_VERSION,
+    limit: int | None = None,
+) -> list[str]:
+    """缺当前模型向量、或内容/模型/预处理签名已变化的文章 id（新的在前）。
+
+    WP7: reuse requires model + text_hash + content_hash/hash_version +
+    preprocess_version match.  Legacy rows with empty signature columns are
+    accepted when their model/text_hash match, avoiding a forced full rebuild.
+    """
+    rows = conn.execute(
+        "SELECT a.article_id, a.title, a.body, a.content_hash, a.hash_version,"
+        " e.text_hash AS existing_hash,"
+        " e.content_hash AS existing_content_hash,"
+        " e.hash_version AS existing_hash_version,"
+        " e.preprocess_version AS existing_preprocess_version"
+        " FROM analyzed_articles a"
+        " LEFT JOIN article_embeddings e ON e.article_id = a.article_id AND e.model = ?"
+        " ORDER BY COALESCE(a.published_at, a.analyzed_at) DESC, a.article_id DESC",
+        (model,),
+    ).fetchall()
+    out: list[str] = []
+    for row in rows:
+        expected = embedding_text_hash(
+            article_embed_text(row["title"], row["body"], max_chars=max_chars)
+        )
+        expected_ch, expected_hv = embedding_source_signature(
+            content_hash=row["content_hash"],
+            hash_version=row["hash_version"],
+            title=row["title"],
+            body=row["body"],
+        )
+        existing_ch = str(row["existing_content_hash"] or "")
+        existing_hv = str(row["existing_hash_version"] or "")
+        existing_pv = str(row["existing_preprocess_version"] or "")
+        if not existing_pv:
+            existing_pv = LEGACY_EMBEDDING_PREPROCESS_VERSION
+        reusable = (
+            row["existing_hash"] == expected
+            and (not existing_ch or existing_ch == expected_ch)
+            and (not existing_hv or existing_hv == expected_hv)
+            and existing_pv == str(preprocess_version or EMBEDDING_PREPROCESS_VERSION)
+        )
+        if reusable:
+            continue
+        out.append(row["article_id"])
+        if limit is not None and len(out) >= limit:
+            break
+    return out
+
+
+def get_embedding(conn: sqlite3.Connection, article_id: str) -> dict[str, Any] | None:
+    """Return one article_embeddings row as a dict (WP7 reuse helper)."""
+    try:
+        row = conn.execute(
+            "SELECT * FROM article_embeddings WHERE article_id = ?", (article_id,)
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    return dict(row) if row is not None else None
+
+
+def embedding_reusable(
+    existing: dict[str, Any] | None,
+    *,
+    model: str,
+    text_hash: str,
+    content_hash: str,
+    hash_version: str,
+    preprocess_version: str = EMBEDDING_PREPROCESS_VERSION,
+) -> bool:
+    """Whether an existing article embedding matches the current signature."""
+    if not existing:
+        return False
+    if str(existing.get("model") or "") != str(model):
+        return False
+    if str(existing.get("text_hash") or "") != str(text_hash):
+        return False
+    existing_ch = str(existing.get("content_hash") or "")
+    existing_hv = str(existing.get("hash_version") or "")
+    existing_pv = str(existing.get("preprocess_version") or "")
+    if not existing_pv:
+        existing_pv = LEGACY_EMBEDDING_PREPROCESS_VERSION
+    if existing_ch and existing_ch != str(content_hash):
+        return False
+    if existing_hv and existing_hv != str(hash_version):
+        return False
+    if existing_pv != str(preprocess_version or EMBEDDING_PREPROCESS_VERSION):
+        return False
+    return True
+
+
+def embedding_stats(conn: sqlite3.Connection, *, model: str) -> dict[str, Any]:
+    """向量覆盖率（给回填 CLI / 运维报告用）。"""
+    total = int(conn.execute("SELECT COUNT(*) FROM analyzed_articles").fetchone()[0])
+    covered = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM article_embeddings WHERE model = ?", (model,)
+        ).fetchone()[0]
+    )
+    return {
+        "total": total,
+        "covered": covered,
+        "missing": max(0, total - covered),
+        "coverage": (covered / total) if total else 0.0,
+        "model": model,
+    }
+
+
+# --- WP1 embedding compensation state / coverage health ----------------------
+
+
+def embedding_coverage_summary(conn: sqlite3.Connection, *, model: str) -> dict[str, Any]:
+    """Cheap SQL coverage snapshot for search/health (no body scan, no IDs)."""
+    total = int(conn.execute("SELECT COUNT(*) FROM analyzed_articles").fetchone()[0])
+    covered = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM analyzed_articles a"
+            " JOIN article_embeddings e ON e.article_id = a.article_id AND e.model = ?",
+            (model,),
+        ).fetchone()[0]
+    )
+    missing = max(0, total - covered)
+    retryable = 0
+    try:
+        retryable = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM embedding_backfill_state s"
+                " JOIN analyzed_articles a ON a.article_id = s.article_id"
+                " WHERE s.model = ? AND s.status = 'retryable'"
+                " AND NOT EXISTS (SELECT 1 FROM article_embeddings e"
+                "   WHERE e.article_id = s.article_id AND e.model = s.model)",
+                (model,),
+            ).fetchone()[0]
+        )
+    except sqlite3.Error:
+        retryable = 0
+    if total == 0:
+        index_state = "empty"
+    elif missing > 0 or retryable > 0:
+        index_state = "updating"
+    else:
+        index_state = "ready"
+    return {
+        "model": model,
+        "total": total,
+        "covered": covered,
+        "missing": missing,
+        "coverage": round(covered / total, 6) if total else 0.0,
+        "retryable": retryable,
+        "index_state": index_state,
+    }
+
+
+def get_embedding_backfill_states(
+    conn: sqlite3.Connection,
+    article_ids: Sequence[str],
+    *,
+    model: str,
+    preprocess_version: str,
+) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    ids = [str(aid) for aid in article_ids]
+    for start in range(0, len(ids), 500):
+        chunk = ids[start : start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM embedding_backfill_state"
+                " WHERE model = ? AND preprocess_version = ?"
+                f" AND article_id IN ({placeholders})",
+                [model, preprocess_version, *chunk],
+            ).fetchall()
+        except sqlite3.Error:
+            continue
+        for row in rows:
+            item = dict(row)
+            out[str(item["article_id"])] = item
+    return out
+
+
+def record_embedding_failure(
+    conn: sqlite3.Connection,
+    *,
+    article_id: str,
+    model: str,
+    preprocess_version: str,
+    content_hash: str,
+    hash_version: str,
+    error_category: str,
+    retry_after_at: str | None,
+    text_hash: str = "",
+    now: str | None = None,
+    commit: bool = False,
+) -> int:
+    """Upsert a retryable failure row; attempts reset when the input signature changes.
+
+    When ``text_hash`` is supplied, the write is conditional in SQL and skipped if
+    a valid (reusable) embedding already exists for this article/model/text hash.
+    This closes the concurrent compensation race where a slower failing worker
+    could otherwise recreate a stale retryable row after another worker succeeded.
+    """
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
+    stamp = now or _now_utc()
+    existing = conn.execute(
+        "SELECT attempts, content_hash, hash_version FROM embedding_backfill_state"
+        " WHERE article_id = ? AND model = ? AND preprocess_version = ?",
+        (article_id, model, preprocess_version),
+    ).fetchone()
+    same_sig = (
+        existing is not None
+        and str(existing["content_hash"] or "") == str(content_hash or "")
+        and str(existing["hash_version"] or "") == str(hash_version or "")
+    )
+    attempts = (int(existing["attempts"] or 0) + 1) if same_sig else 1
+    values = (
+        article_id, model, preprocess_version, str(content_hash or ""),
+        str(hash_version or ""), "retryable", attempts, str(error_category or "")[:60],
+        retry_after_at, stamp,
+    )
+    upsert_sql = (
+        " ON CONFLICT(article_id, model, preprocess_version) DO UPDATE SET"
+        " content_hash = excluded.content_hash, hash_version = excluded.hash_version,"
+        " status = excluded.status, attempts = excluded.attempts,"
+        " last_error_category = excluded.last_error_category,"
+        " retry_after_at = excluded.retry_after_at, updated_at = excluded.updated_at"
+    )
+    if text_hash:
+        cur = conn.execute(
+            "INSERT INTO embedding_backfill_state (article_id, model, preprocess_version,"
+            " content_hash, hash_version, status, attempts, last_error_category,"
+            " retry_after_at, updated_at)"
+            " SELECT ?,?,?,?,?,?,?,?,?,?"
+            " WHERE NOT EXISTS ("
+            "   SELECT 1 FROM article_embeddings e"
+            "   WHERE e.article_id = ? AND e.model = ? AND e.text_hash = ?"
+            "     AND (COALESCE(e.content_hash, '') = '' OR e.content_hash = ?)"
+            "     AND (COALESCE(e.hash_version, '') = '' OR e.hash_version = ?)"
+            "     AND (COALESCE(e.preprocess_version, '') = '' OR e.preprocess_version = ?)"
+            " )" + upsert_sql,
+            (
+                *values,
+                article_id, model, text_hash, str(content_hash or ""),
+                str(hash_version or ""), preprocess_version,
+            ),
+        )
+        if cur.rowcount == 0:
+            # A valid embedding won the race; remove any leftover state for this key.
+            conn.execute(
+                "DELETE FROM embedding_backfill_state"
+                " WHERE article_id = ? AND model = ? AND preprocess_version = ?",
+                (article_id, model, preprocess_version),
+            )
+            if commit:
+                conn.commit()
+            return 0
+    else:
+        conn.execute(
+            "INSERT INTO embedding_backfill_state (article_id, model, preprocess_version,"
+            " content_hash, hash_version, status, attempts, last_error_category,"
+            " retry_after_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)" + upsert_sql,
+            values,
+        )
+    if commit:
+        conn.commit()
+    return attempts
+
+
+def clear_embedding_state(
+    conn: sqlite3.Connection, article_ids: Sequence[str], *, commit: bool = False
+) -> None:
+    namespace_guard.ensure_namespace_binding(conn, analysis_contract.configured_namespace())
+    ids = [str(aid) for aid in article_ids]
+    for start in range(0, len(ids), 500):
+        chunk = ids[start : start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        try:
+            conn.execute(
+                f"DELETE FROM embedding_backfill_state WHERE article_id IN ({placeholders})",
+                chunk,
+            )
+        except sqlite3.Error:
+            pass
+    if commit:
+        conn.commit()
+
+
+def embedding_retry_summary(
+    conn: sqlite3.Connection,
+    *,
+    model: str,
+    now: dt.datetime | None = None,
+    article_ids: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    current = now or dt.datetime.now(dt.timezone.utc)
+    sql = (
+        "SELECT s.article_id, s.status, s.attempts, s.retry_after_at"
+        " FROM embedding_backfill_state s"
+        " JOIN analyzed_articles a ON a.article_id = s.article_id"
+        " WHERE s.model = ?"
+    )
+    if article_ids is None:
+        # Defensive: never let a stale retryable row for an already-embedded
+        # article keep health/search in "updating" forever.
+        sql += (
+            " AND NOT EXISTS (SELECT 1 FROM article_embeddings e"
+            "   WHERE e.article_id = s.article_id AND e.model = s.model)"
+        )
+    try:
+        rows = conn.execute(sql, (model,)).fetchall()
+    except sqlite3.Error:
+        rows = []
+    allowed = {str(aid) for aid in article_ids} if article_ids is not None else None
+    retryable = 0
+    waiting = 0
+    attempts = 0
+    for row in rows:
+        if str(row["status"] or "") != "retryable":
+            continue
+        if allowed is not None and str(row["article_id"] or "") not in allowed:
+            continue
+        retryable += 1
+        attempts += int(row["attempts"] or 0)
+        retry_at = analysis_contract.parse_utc(row["retry_after_at"]) if row["retry_after_at"] else None
+        if retry_at is not None and retry_at > current:
+            waiting += 1
+    return {"retryable": retryable, "retry_waiting": waiting, "attempts_total": attempts}
+
+
+# --- WP1 paused job recovery claim (cross-worker safe via BEGIN IMMEDIATE) ---
+
+
+def list_paused_recovery_candidates(
+    conn: sqlite3.Connection,
+    *,
+    max_attempts: int,
+    now: dt.datetime | None = None,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """Queued jobs paused by budget/circuit that are due and below the attempt cap."""
+    current = now or dt.datetime.now(dt.timezone.utc)
+    rows = conn.execute(
+        "SELECT id, payload, analysis_run_id, recovery_attempts, retry_after_at,"
+        " error, error_category, created_at FROM analysis_jobs"
+        " WHERE status = 'queued' AND ("
+        " error_category IN ('circuit_open','budget')"
+        " OR error LIKE 'LLMCircuitOpen%' OR error LIKE 'LLMBudgetExceeded%')"
+        " ORDER BY COALESCE(retry_after_at, created_at) ASC LIMIT 200"
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        attempts = int(item.get("recovery_attempts") or 0)
+        if attempts >= int(max_attempts):
+            continue
+        retry_at = (
+            analysis_contract.parse_utc(item["retry_after_at"])
+            if item.get("retry_after_at")
+            else None
+        )
+        if retry_at is not None and retry_at > current:
+            continue
+        payload = _load_json(item.get("payload") or "{}")
+        item["payload"] = payload if isinstance(payload, dict) else {}
+        out.append(item)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def claim_paused_job_recovery(
+    conn: sqlite3.Connection,
+    *,
+    job_id: str,
+    expected_attempts: int,
+    now_iso: str,
+) -> bool:
+    """Atomically move one due paused job back to runnable; returns False if lost."""
+    cur = conn.execute(
+        "UPDATE analysis_jobs SET error = '', error_category = NULL, retry_after_at = NULL,"
+        " recovery_attempts = COALESCE(recovery_attempts, 0) + 1, last_recovery_at = ?,"
+        " heartbeat_at = ?"
+        " WHERE id = ? AND status = 'queued' AND COALESCE(recovery_attempts, 0) = ?"
+        " AND (error_category IN ('circuit_open','budget')"
+        " OR error LIKE 'LLMCircuitOpen%' OR error LIKE 'LLMBudgetExceeded%')",
+        (now_iso, now_iso, job_id, int(expected_attempts)),
+    )
+    if cur.rowcount != 1:
+        return False
+    row = conn.execute(
+        "SELECT analysis_run_id FROM analysis_jobs WHERE id = ?", (job_id,)
+    ).fetchone()
+    if row is not None and row["analysis_run_id"] is not None:
+        update_analysis_run(
+            conn,
+            int(row["analysis_run_id"]),
+            status="queued",
+            error_category="",
+            error_summary="",
+            retry_after_at="",
+            now=now_iso,
+            commit=False,
+        )
+    return True

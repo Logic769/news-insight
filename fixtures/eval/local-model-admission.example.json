@@ -1,0 +1,67 @@
+{
+  "manifest_version": "local-model-admission-1",
+  "generated_at": "2026-12-31",
+  "note": "模板：仅用于离线准入校验，示例候选未评审/未提供权重/未做 benchmark，eligible 必须为 false；不得据此下载模型或修改镜像。",
+  "policy": {
+    "network_download_allowed": false,
+    "image_include_requires_admitted": true,
+    "min_benchmark_records": 500,
+    "min_benchmark_sources": 50,
+    "required_benchmark_dataset": "frozen-test",
+    "required_license_review": "approved"
+  },
+  "candidates": [
+    {
+      "candidate_id": "example-unreviewed-candidate",
+      "model_family": "example-local-extractor",
+      "repository": "https://example.invalid/unreviewed/model",
+      "revision": "",
+      "admission": {
+        "requested_mode": "shadow_candidate",
+        "notes": "模板占位，未申请准入"
+      },
+      "license": {
+        "spdx": "",
+        "license_file": "",
+        "review_status": "not_reviewed",
+        "reviewed_by": "",
+        "reviewed_at": "",
+        "commercial_use_allowed": false,
+        "redistribution_allowed": false
+      },
+      "weights": {
+        "offline_required": true,
+        "download_at_runtime": false,
+        "offline_verified": false,
+        "files": []
+      },
+      "runtime": {
+        "python_packages": [],
+        "cpu_cores": 0,
+        "rss_mb": 0,
+        "startup_ms": 0,
+        "p50_ms": 0,
+        "p95_ms": 0,
+        "gpu": "not_measured",
+        "requires_network": true
+      },
+      "benchmark": {
+        "dataset": {
+          "name": "",
+          "sha256": "",
+          "n_records": 0,
+          "n_sources": 0,
+          "split": "",
+          "frozen": false,
+          "acceptance_eligible": false
+        },
+        "macro_f1": null,
+        "micro_f1": null,
+        "p50_ms": null,
+        "p95_ms": null,
+        "error_rate": null,
+        "evidence_path": ""
+      }
+    }
+  ]
+}
