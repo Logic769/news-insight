@@ -29,7 +29,7 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
 
       # 只读门禁（stdlib、无 fix）：Dockerfile digest / --require-hashes、requirements.lock
       # 全量 == + --hash=sha256、MODEL_MANIFEST.json 修订与权重哈希、SBOM 与锁文件绑定。
@@ -87,7 +87,7 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
           cache: pip
           cache-dependency-path: pyproject.toml
 
