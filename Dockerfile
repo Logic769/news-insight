@@ -2,7 +2,7 @@
 # 基础镜像按 digest 固定（python:3.12-slim 多架构索引 digest；linux/amd64 manifest
 # sha256:1148dbb014615300fa7e713b2f94f550c0d1c69780c0805f84f093ceee34dd0b）。
 # 升级前先审阅上游变更，再同步更新本行 digest（CI 会检查 FROM 必须带 @sha256）。
-FROM python:3.12-slim@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
