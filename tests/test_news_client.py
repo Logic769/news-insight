@@ -221,11 +221,15 @@ def test_hydrate_bodies_uses_detail_and_keeps_order(settings, monkeypatch):
 
 
 class _ErrorResponse:
-    def __init__(self, status_code, *, text="", payload=None, json_error=False):
+    def __init__(
+        self, status_code, *, text="", payload=None, json_error=False, headers=None
+    ):
         self.status_code = status_code
         self.text = text
         self._payload = payload
         self._json_error = json_error
+        if headers is not None:
+            self.headers = headers
 
     def json(self):
         if self._json_error:
@@ -241,10 +245,15 @@ def _admin_error(
     payload=None,
     text="",
     json_error=False,
+    headers=None,
     action="create",
 ):
     response = _ErrorResponse(
-        status_code, text=text, payload=payload, json_error=json_error
+        status_code,
+        text=text,
+        payload=payload,
+        json_error=json_error,
+        headers=headers,
     )
 
     class FakeClient:
@@ -315,6 +324,53 @@ def test_admin_call_non_json_error_fallback_is_bounded_and_sanitized(
     assert "  " not in reason
     assert len(reason) <= 300
     assert reason in str(error)
+
+
+def test_admin_call_suppresses_html_non_json_by_content_type(settings, monkeypatch):
+    html = "<html><head><title>404 Not Found</title></head><body>nginx</body></html>"
+    error = _admin_error(
+        settings,
+        monkeypatch,
+        400,
+        text=html,
+        json_error=True,
+        headers={"Content-Type": "text/html; charset=utf-8"},
+    )
+    assert error.upstream_message == ""
+    assert "<html" not in str(error).lower()
+    assert "nginx" not in str(error)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "<!DOCTYPE html><html><body>gateway error</body></html>",
+        "  \n<html><body>bad gateway</body></html>",
+    ],
+)
+def test_admin_call_suppresses_html_looking_non_json_without_headers(
+    settings, monkeypatch, text
+):
+    error = _admin_error(settings, monkeypatch, 400, text=text, json_error=True)
+    assert error.upstream_message == ""
+    assert "<!doctype" not in str(error).lower()
+    assert "<html" not in str(error).lower()
+
+
+def test_admin_call_404_html_page_not_attached(settings, monkeypatch):
+    html = "<html><body><h1>404 Not Found</h1></body></html>"
+    error = _admin_error(
+        settings,
+        monkeypatch,
+        404,
+        text=html,
+        json_error=True,
+        headers={"content-type": "text/html"},
+        action="delete",
+    )
+    assert str(error) == "站点不存在"
+    assert error.status_code == 404
+    assert error.upstream_message == ""
 
 
 def test_admin_call_404_keeps_site_not_found_message_and_attaches_reason(

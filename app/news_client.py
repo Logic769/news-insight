@@ -105,14 +105,51 @@ def _upstream_reason_from_body(body: Any) -> str:
     return ""
 
 
+def _header_value(headers: Any, name: str) -> str:
+    if headers is None:
+        return ""
+    try:
+        value = headers.get(name)
+    except (AttributeError, TypeError):
+        value = None
+    if value is not None:
+        return str(value)
+    try:
+        for key, candidate in headers.items():
+            if str(key).lower() == name.lower():
+                return str(candidate)
+    except (AttributeError, TypeError):
+        return ""
+    return ""
+
+
+def _looks_like_html_response(resp: Any) -> bool:
+    """上游/网关 HTML 错误页（Nginx 404 等）不能作为业务可读原因透传。"""
+    content_type = _header_value(getattr(resp, "headers", None), "content-type").lower()
+    if "text/html" in content_type or "application/xhtml" in content_type:
+        return True
+    text = getattr(resp, "text", "")
+    if not isinstance(text, str):
+        text = str(text or "")
+    return text.lstrip().startswith("<")
+
+
+def _response_text_fallback(resp: Any) -> str:
+    if _looks_like_html_response(resp):
+        return ""
+    return sanitize_upstream_reason(getattr(resp, "text", ""))
+
+
 def _upstream_reason_from_response(resp: Any) -> str:
+    # HTML 错误页（Content-Type 为 HTML 或文本以 < 开头）一律不透传，
+    # 即使网关误把 HTML 标成 JSON 也不把原始页面带进业务错误消息。
+    if _looks_like_html_response(resp):
+        return ""
     try:
         body = resp.json()
     except ValueError:
-        return sanitize_upstream_reason(getattr(resp, "text", ""))
-    return _upstream_reason_from_body(body) or sanitize_upstream_reason(
-        getattr(resp, "text", "")
-    )
+        return _response_text_fallback(resp)
+    return _upstream_reason_from_body(body) or _response_text_fallback(resp)
 
 
 def _to_int(value: Any, default: int = 0) -> int:
@@ -322,9 +359,10 @@ class NewsClient:
             )
         if resp.status_code >= 400:
             reason = _upstream_reason_from_response(resp)
-            detail = reason or sanitize_upstream_reason(resp.text)
+            detail = reason or _response_text_fallback(resp)
+            suffix = f": {detail}" if detail else ""
             raise UpstreamError(
-                f"新闻 API 返回 {resp.status_code}: {detail}",
+                f"新闻 API 返回 {resp.status_code}{suffix}",
                 status_code=resp.status_code,
                 fallbackable=False,
                 upstream_message=reason,
