@@ -267,7 +267,30 @@ def build_freshness_report(
     if missing:
         raise ValueError("insight 库缺少表: " + ", ".join(missing))
 
-    rows = [dict(r) for r in conn.execute("SELECT * FROM analyzed_articles")]
+    # 只投影报告实际读取的列：body/body_html/raw_content/input_parts_json 等大字段
+    # 一旦被 SELECT * 读入就会随全表行堆在内存里。游标逐行迭代，不构造 list[dict]。
+    analyzed_columns = (
+        "article_id",
+        "source",
+        "analysis_state",
+        "analysis_version",
+        "analyzed_at",
+        "ingested_at",
+        "published_at_utc",
+        "published_at",
+        "content_hash",
+        "hash_version",
+    )
+    existing_columns = {
+        str(r[1]) for r in conn.execute("PRAGMA table_info(analyzed_articles)")
+    }
+    selected_columns = [c for c in analyzed_columns if c in existing_columns]
+    analyzed_sql = (
+        "SELECT " + ", ".join(selected_columns) + " FROM analyzed_articles"
+        if selected_columns
+        else "SELECT 1 FROM analyzed_articles"
+    )
+    analyzed_rows = conn.execute(analyzed_sql)
     stage_rows: dict[str, list[dict[str, Any]]] = {}
     for r in conn.execute(
         "SELECT article_id, stage, status, engine, degraded, content_hash, hash_version,"
@@ -337,7 +360,8 @@ def build_freshness_report(
                 values.append(str(row.get("analysis_version") or ""))
         return tuple(values)
 
-    for row in rows:
+    for db_row in analyzed_rows:
+        row = dict(db_row)
         analyzed_raw = row.get("analyzed_at")
         analyzed_dt = analysis_contract.parse_utc(analyzed_raw)
         if analyzed_dt is None:

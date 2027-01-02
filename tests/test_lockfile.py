@@ -47,3 +47,18 @@ def test_lock_blocks_another_process(tmp_path, monkeypatch):
     finally:
         child.terminate()
         child.wait(timeout=10)
+
+
+def test_unbound_lock_uses_insight_db_parent(tmp_path, monkeypatch):
+    monkeypatch.delenv("DATA_DIR", raising=False)
+    monkeypatch.delenv("INSIGHT_DB", raising=False)
+    db_file = tmp_path / "custom-data" / "insight-custom.db"
+    monkeypatch.setenv("INSIGHT_DB", str(db_file))
+    lock = ProcessFileLock()
+    try:
+        assert lock.acquire(blocking=False)
+        lock_path = db_file.parent / ".insight.analyze.lock"
+        assert lock_path.exists()
+    finally:
+        lock.release()
+    assert lock_path.exists()

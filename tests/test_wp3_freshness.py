@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import sqlite3
+import tracemalloc
 from dataclasses import replace
 from pathlib import Path
 
@@ -397,3 +398,134 @@ def test_freshness_group_and_stage_missing_degraded_error_rates(tmp_path):
     assert rules["degraded"] == 1 and rules["error_count"] == 1
     assert rules["error_rate"] == 1.0 and rules["missing"] == 1
     assert rules["metric_sample_count"] == 0
+
+
+def test_freshness_projects_small_columns_and_streams_rows(tmp_path):
+    """ISSUE-02：analyzed_articles 只查询报告实际读取的列，不能 SELECT *。"""
+    settings = _settings(tmp_path)
+    db.init_db(settings.db_path)
+    conn = db.connect(settings.db_path)
+    try:
+        _insert_row(
+            conn, "small", source="srcS", state="complete", content_hash=H1,
+            analyzed_at="2026-12-30 08:00:00",
+            published_at_utc="2026-12-30T07:50:00Z",
+            ingested_at="2026-12-30T07:55:00.000Z",
+        )
+        conn.execute(
+            "UPDATE analyzed_articles SET body=?, body_html=?, input_parts_json=?,"
+            " engine_metadata_json=? WHERE article_id=?",
+            ("正文", "<p>body_html</p>", "{}", "{}", "small"),
+        )
+        conn.commit()
+        statements: list[str] = []
+        conn.set_trace_callback(statements.append)
+        report = freshness.build_freshness_report(
+            conn, since=SINCE, until=UNTIL, crawler=None, now=NOW
+        )
+    finally:
+        conn.close()
+    assert report["counts"]["rows"] == 1
+    analyzed_sql = [
+        sql for sql in statements
+        if " from analyzed_articles" in " ".join(sql.lower().split())
+    ]
+    assert len(analyzed_sql) == 1
+    projected = analyzed_sql[0].lower()
+    assert "select *" not in projected
+    for column in (
+        "body", "body_html", "body_norm", "raw_content",
+        "input_parts_json", "engine_metadata_json",
+    ):
+        assert column not in projected
+
+
+def test_freshness_huge_body_html_never_enters_memory(tmp_path):
+    """ISSUE-02：超大 body_html 不应被拉进 Python 内存，计数仍正确。"""
+    settings = _settings(tmp_path)
+    db.init_db(settings.db_path)
+    conn = db.connect(settings.db_path)
+    try:
+        _insert_row(
+            conn, "big", source="srcBig", state="complete", content_hash=H2,
+            analyzed_at="2026-12-30 08:00:00",
+            published_at_utc="2026-12-30T07:50:00Z",
+            ingested_at="2026-12-30T07:55:00.000Z",
+        )
+        conn.execute(
+            "UPDATE analyzed_articles SET body_html=? WHERE article_id=?",
+            ("x" * (8 * 1024 * 1024), "big"),
+        )
+        conn.commit()
+        tracemalloc.start()
+        try:
+            report = freshness.build_freshness_report(
+                conn, since=SINCE, until=UNTIL, crawler=None, now=NOW
+            )
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+    finally:
+        conn.close()
+    assert report["counts"]["rows"] == 1
+    assert report["counts"]["complete"] == 1
+    assert report["raw"]["groups"][0]["group"] == {"source": "srcBig"}
+    assert peak < 2 * 1024 * 1024, f"peak Python memory too high: {peak}"
+
+
+def test_freshness_tolerates_old_table_missing_analysis_state(tmp_path):
+    """ISSUE-02 边界：旧库缺 analysis_state 等列时按实际列投影，不抛 OperationalError。"""
+    db_path = tmp_path / "old.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE analyzed_articles (
+            article_id TEXT PRIMARY KEY,
+            source TEXT NOT NULL,
+            analyzed_at TEXT NOT NULL,
+            ingested_at TEXT,
+            published_at TEXT,
+            published_at_utc TEXT,
+            content_hash TEXT,
+            hash_version TEXT,
+            analysis_version TEXT,
+            body_html TEXT
+        );
+        CREATE TABLE analysis_stage_runs (
+            article_id TEXT, stage TEXT, status TEXT, engine TEXT,
+            degraded INTEGER, content_hash TEXT, hash_version TEXT,
+            queued_at TEXT, created_at TEXT, started_at TEXT,
+            finished_at TEXT, updated_at TEXT
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO analyzed_articles (article_id, source, analyzed_at,"
+        " ingested_at, published_at_utc, content_hash, hash_version,"
+        " analysis_version, body_html) VALUES (?,?,?,?,?,?,?,?,?)",
+        (
+            "old1", "srcOld", "2026-12-30 08:00:00",
+            "2026-12-30T07:55:00.000Z", "2026-12-30T07:50:00Z",
+            H1, analysis_contract.HASH_VERSION, "av-old", "<p>old</p>",
+        ),
+    )
+    conn.commit()
+    conn.row_factory = sqlite3.Row
+    try:
+        report = freshness.build_freshness_report(
+            conn, since=SINCE, until=UNTIL, crawler=None, now=NOW
+        )
+    finally:
+        conn.close()
+    counts = report["counts"]
+    assert counts["rows"] == 1
+    assert counts["legacy"] == 1
+    assert counts["complete"] == 0
+    assert counts["available"] == 0
+    assert counts["missing_commit"] == 1
+    assert counts["missing_ingest"] == 0
+    assert counts["missing_published"] == 0
+    group = report["raw"]["groups"][0]
+    assert group["group"] == {"source": "srcOld"}
+    assert group["count"] == 1
+    assert group["counts"]["legacy"] == 1

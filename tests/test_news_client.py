@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 
 import pytest
@@ -217,3 +218,142 @@ def test_hydrate_bodies_uses_detail_and_keeps_order(settings, monkeypatch):
     )
     out = client.hydrate_bodies(articles, "live")
     assert [a.body for a in out] == ["body-a", "body-b"]
+
+
+class _ErrorResponse:
+    def __init__(self, status_code, *, text="", payload=None, json_error=False):
+        self.status_code = status_code
+        self.text = text
+        self._payload = payload
+        self._json_error = json_error
+
+    def json(self):
+        if self._json_error:
+            raise ValueError("not json")
+        return self._payload
+
+
+def _admin_error(
+    settings,
+    monkeypatch,
+    status_code,
+    *,
+    payload=None,
+    text="",
+    json_error=False,
+    action="create",
+):
+    response = _ErrorResponse(
+        status_code, text=text, payload=payload, json_error=json_error
+    )
+
+    class FakeClient:
+        def __init__(self, timeout=None):
+            pass
+
+        def request(self, method, url, headers=None, json=None):
+            return response
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(nc.httpx, "Client", FakeClient)
+    client = NewsClient(settings)
+    with pytest.raises(UpstreamError) as excinfo:
+        if action == "delete":
+            client.delete_site("示例")
+        else:
+            client.create_site({"name": "示例"})
+    return excinfo.value
+
+
+def test_admin_call_extracts_crawler_error_envelope(settings, monkeypatch):
+    reason = "目标地址属于内网、回环或保留地址，已拒绝"
+    error = _admin_error(
+        settings,
+        monkeypatch,
+        400,
+        payload={"error": {"code": "http_error", "status": 400, "message": reason}},
+        text=reason,
+    )
+    assert error.status_code == 400
+    assert error.fallbackable is False
+    assert error.upstream_message == reason
+    assert reason in str(error)
+    assert "400" in str(error)
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (
+            {"error": {"message": "EM", "detail": "ED"}, "detail": "D", "message": "M"},
+            "EM",
+        ),
+        ({"error": {"detail": "ED"}, "detail": "D", "message": "M"}, "ED"),
+        ({"detail": "D", "message": "M"}, "D"),
+        ({"detail": {"loc": ["body"]}, "message": "M"}, "M"),
+        ({"message": "  M only  "}, "M only"),
+        ({"msg": "ENVELOPE MSG"}, "ENVELOPE MSG"),
+    ],
+)
+def test_admin_call_reason_priority_order(settings, monkeypatch, payload, expected):
+    error = _admin_error(settings, monkeypatch, 400, payload=payload, text="RAW TEXT")
+    assert error.upstream_message == expected
+    assert expected in str(error)
+    assert "RAW TEXT" not in str(error)
+
+
+def test_admin_call_non_json_error_fallback_is_bounded_and_sanitized(
+    settings, monkeypatch
+):
+    raw = "  upstream\tfailure\x00\n" + "x" * 1000
+    error = _admin_error(settings, monkeypatch, 400, text=raw, json_error=True)
+    reason = error.upstream_message
+    assert reason.startswith("upstream failure")
+    assert "\x00" not in reason and "\n" not in reason and "\t" not in reason
+    assert "  " not in reason
+    assert len(reason) <= 300
+    assert reason in str(error)
+
+
+def test_admin_call_404_keeps_site_not_found_message_and_attaches_reason(
+    settings, monkeypatch
+):
+    error = _admin_error(
+        settings,
+        monkeypatch,
+        404,
+        payload={"error": {"code": "not_found", "message": "no such site"}},
+        text="no such site",
+        action="delete",
+    )
+    assert str(error) == "站点不存在"
+    assert error.status_code == 404
+    assert error.upstream_message == "no such site"
+
+
+def test_upstream_error_defaults_upstream_message_empty():
+    assert UpstreamError("x").upstream_message == ""
+
+
+def test_admin_call_sanitizes_json_error_message_specials(settings, monkeypatch):
+    raw = (
+        "head" + chr(0xD800) + chr(0) + chr(0x202E)
+        + "a" * 400 + chr(0x200B) + "tail"
+    )
+    error = _admin_error(
+        settings,
+        monkeypatch,
+        400,
+        payload={"error": {"message": raw}},
+        text="",
+    )
+    reason = error.upstream_message
+    assert len(reason) <= 300
+    assert chr(0xD800) not in reason
+    assert chr(0) not in reason
+    assert chr(0x202E) not in reason
+    assert chr(0x200B) not in reason
+    assert "a" * 100 in reason
+    json.dumps({"msg": str(error)}, ensure_ascii=False).encode("utf-8")

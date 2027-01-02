@@ -182,6 +182,8 @@ services:
       # 入站鉴权：用户登录用 Bearer Token；服务间调用可用 X-API-Key
       INSIGHT_API_KEY: ${INSIGHT_API_KEY:-}
       INSIGHT_REQUIRE_AUTH: ${INSIGHT_REQUIRE_AUTH:-0}
+      # production 时 fail-closed：需同时满足 INSIGHT_REQUIRE_AUTH=1、NEWS_SOURCE_MODE=live、NEWS_API_KEY 非空
+      APP_ENV: ${APP_ENV:-development}
       # 首次启动且 users 表为空时创建管理员
       INSIGHT_ADMIN_USERNAME: ${INSIGHT_ADMIN_USERNAME:-admin}
       INSIGHT_ADMIN_PASSWORD: ${INSIGHT_ADMIN_PASSWORD:-}
