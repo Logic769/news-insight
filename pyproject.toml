@@ -20,7 +20,7 @@ dependencies = [
 [project.optional-dependencies]
 # 版本与 CI（.github/workflows/ci.yml）保持一致，避免本地与 CI 结论不同。
 # pyyaml 同时供 tools/yaml_lint.py 与 tests/test_yaml_lint.py 使用，版本与 CI 一致。
-dev = ["pytest>=8.0", "ruff==0.17.5", "mypy==2.4.1", "pyyaml>=6,<7", "types-PyYAML>=6.0,<7", "tomli>=2; python_version < '3.11'"]
+dev = ["pytest>=8.0", "ruff==0.17.5", "mypy==2.5.0", "pyyaml>=6,<7", "types-PyYAML>=6.0,<7", "tomli>=2; python_version < '3.11'"]
 # 语义检索本地模型（fastembed + onnxruntime）：只装进镜像（Dockerfile `.[models]`），
 # CI 的 [dev] 不装，单测用假 runtime 注入。0.10.0 实测支持 bge-small-zh-v1.5 + bge-reranker-base。
 models = ["fastembed==0.10.0"]
